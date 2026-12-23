@@ -162,6 +162,7 @@ import subprocess
 import json
 import time
 import math
+import threading
 import re
 from pathlib import Path
 
@@ -282,13 +283,158 @@ except (ImportError, OSError):
     print("âš ï¸  sounddevice or scipy unavailable - voiceover recording disabled")
 
 from PyQt6.QtWidgets import *
-from PyQt6.QtCore import QThread, pyqtSignal, Qt, QSettings, QUrl, QPointF, QTimer, QEvent, QPoint, QRect, QRectF, QObject, QSize
+from PyQt6.QtCore import QThread, pyqtSignal, Qt, QSettings, QUrl, QPointF, QTimer, QEvent, QPoint, QRect, QRectF, QObject, QSize, QStandardPaths, QMetaObject, QByteArray
+
+try:
+    from PyQt6.QtSvg import QSvgRenderer as _QSvgRenderer
+    _HAVE_QTSVG = True
+except Exception:
+    _QSvgRenderer = None
+    _HAVE_QTSVG = False
+
+_FEP_SVG_PATHS = {
+    "pointer": '<path d="M5 3l14 9-6.2 1.2L9.6 19.5 5 3z"/>',
+    "cut": '<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12"/>',
+    "text": '<path d="M4 7V4h16v3M9 20h6M12 4v16"/>',
+    "fx": '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 3v4M17 5h4"/>',
+    "audio": '<path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/>',
+    "music": '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+    "layers": '<path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 12l10 5 10-5"/><path d="M2 17l10 5 10-5"/>',
+    "media": '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16M2 10h5M2 14h5M17 10h5M17 14h5M7 12h10"/>',
+    "dwell": '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
+    "float": '<rect x="5" y="7" width="12" height="12" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-2"/>',
+    "close": '<path d="M18 6L6 18M6 6l12 12"/>',
+}
+
+def _fep_svg_icon(name, color="#94a3b8", size=18):
+    """Render crisp lucide-style inline SVG vector icon at 2x HiDPI."""
+    if not _HAVE_QTSVG or name not in _FEP_SVG_PATHS:
+        return QIcon()
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
+        f'viewBox="0 0 24 24" fill="none" stroke="{color}" '
+        f'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+        f'{_FEP_SVG_PATHS[name]}</svg>'
+    )
+    renderer = _QSvgRenderer(QByteArray(svg.encode("utf-8")))
+    px = max(16, int(size) * 2)
+    pm = QPixmap(px, px)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    renderer.render(p)
+    p.end()
+    pm.setDevicePixelRatio(2.0)
+    return QIcon(pm)
+
+def _fep_apply_glow(widget, color_hex="#22d3ee", blur=18, alpha=95):
+    """Apply subtle ambient glow shadow (safe no-op if unavailable)."""
+    try:
+        eff = QGraphicsDropShadowEffect(widget)
+        c = QColor(color_hex)
+        c.setAlpha(int(alpha))
+        eff.setColor(c)
+        eff.setBlurRadius(float(blur))
+        eff.setOffset(0, 0)
+        widget.setGraphicsEffect(eff)
+    except Exception:
+        pass
+
+def _fep_make_dock_header(title, dock, compact=False):
+    """Sleek 26px custom QDockWidget title bar (preserves 100% drag/dock/float)."""
+    bar = QWidget()
+    bar.setObjectName("FepDockHeader")
+    if compact:
+        bar.setFixedHeight(16)
+        bar.setStyleSheet(
+            "QWidget#FepDockHeader { background: #090a10;"
+            " border-bottom: 1px solid rgba(255,255,255,0.05); }"
+        )
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        grip = QLabel()
+        grip.setFixedSize(22, 3)
+        grip.setStyleSheet("background: rgba(148,163,184,0.35); border-radius: 1px; border: none;")
+        lay.addWidget(grip)
+        bar.setToolTip("Drag to reposition Tool Rail")
+        return bar
+
+    bar.setFixedHeight(28)
+    bar.setStyleSheet(
+        "QWidget#FepDockHeader { background: #090a10;"
+        " border-bottom: 1px solid rgba(255,255,255,0.07);"
+        " border-top-left-radius: 12px; border-top-right-radius: 12px; }"
+    )
+    lay = QHBoxLayout(bar)
+    lay.setContentsMargins(10, 0, 6, 0)
+    lay.setSpacing(7)
+
+    dot = QLabel()
+    dot.setFixedSize(6, 6)
+    dot.setStyleSheet("background: #22d3ee; border-radius: 3px; border: none;")
+    lay.addWidget(dot)
+
+    lbl = QLabel(title.upper())
+    lbl.setStyleSheet(
+        "color: #94a3b8; font-size: 9.5px; font-weight: 700;"
+        " letter-spacing: 1.6px; font-family: 'Inter', 'Segoe UI', sans-serif;"
+        " background: transparent; border: none;"
+    )
+    lay.addWidget(lbl)
+    lay.addStretch()
+
+    btn_css = (
+        "QPushButton { background: transparent; border: 1px solid transparent;"
+        " border-radius: 6px; padding: 0px; }"
+        "QPushButton:hover { background: rgba(255,255,255,0.09);"
+        " border-color: rgba(255,255,255,0.12); }"
+    )
+    float_btn = QPushButton()
+    float_btn.setFixedSize(20, 20)
+    float_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    float_btn.setToolTip("Float / Dock panel")
+    float_btn.setStyleSheet(btn_css)
+    ic_float = _fep_svg_icon("float", "#64748b", 12)
+    if not ic_float.isNull():
+        float_btn.setIcon(ic_float)
+        float_btn.setIconSize(QSize(12, 12))
+    else:
+        float_btn.setText("⧉")
+    float_btn.clicked.connect(lambda: dock.setFloating(not dock.isFloating()))
+    lay.addWidget(float_btn)
+
+    close_btn = QPushButton()
+    close_btn.setFixedSize(20, 20)
+    close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    close_btn.setToolTip("Hide panel (reopen in View menu)")
+    close_btn.setStyleSheet(
+        "QPushButton { background: transparent; border: 1px solid transparent;"
+        " border-radius: 6px; padding: 0px; }"
+        "QPushButton:hover { background: rgba(239,68,68,0.22);"
+        " border-color: rgba(239,68,68,0.45); }"
+    )
+    ic_close = _fep_svg_icon("close", "#64748b", 12)
+    if not ic_close.isNull():
+        close_btn.setIcon(ic_close)
+        close_btn.setIconSize(QSize(12, 12))
+    else:
+        close_btn.setText("×")
+    close_btn.clicked.connect(dock.hide)
+    lay.addWidget(close_btn)
+    return bar
 from PyQt6.QtGui import (
     QFont, QPalette, QColor, QPainter, QBrush, QPen, QCursor, QAction, QPainterPath,
-    QMouseEvent, QImage, QPixmap, QConicalGradient, QRadialGradient, QLinearGradient,
+    QMouseEvent, QImage, QPixmap, QIcon, QConicalGradient, QRadialGradient, QLinearGradient, QFontDatabase,
 )
 
-__version__ = "0.97.2"
+__version__ = "0.98.0"
+RELEASE_LABEL = ""
+# Bumped whenever the embedded preview pipeline changes. Printed in the window
+# title and written to preview-debug.log at startup so it is always obvious
+# WHICH build is running (stale packaged builds have caused repeated ghost
+# reports of already-fixed preview bugs).
+FEP_PREVIEW_BUILD = "R103"
 GITHUB_REPO = "cpgplays/FastEncodePro"
 
 class UpdateManager:
@@ -1223,6 +1369,28 @@ def get_export_extension_for_settings(settings):
         codec = 'hevc_nvenc'
     return get_export_extension_for_codec(codec)
 
+def ensure_export_extension(path, settings=None):
+    """Append the expected export extension to a bare output filename.
+
+    The Windows NATIVE save dialog silently appends the selected filter's
+    suffix when the user types just a name ("2" -> "2.mp4"), but Qt's
+    NON-native widget dialog - used since the native-dialog-hang fix -
+    returns the text exactly as typed. A bare path like "E:/2" then
+    reaches ffmpeg with no extension and every pass dies with
+    "Unable to choose an output format for 'E:/2'". This restores the
+    auto-append behavior for every export entry point.
+    """
+    _known_exts = {
+        '.mp4', '.mkv', '.mov', '.webm', '.avi', '.flv', '.ts', '.m4v',
+        '.mp3', '.wav', '.flac', '.aac', '.m4a', '.ogg', '.opus',
+    }
+    _root, e = os.path.splitext(path)
+    if e and e.lower() in _known_exts:
+        return path  # user supplied a real media extension - respect it
+    # Handle bare names, trailing dots, or dots inside the title (e.g. "My Video. Final.")
+    clean_base = path.rstrip('. ')
+    return clean_base + get_export_extension_for_settings(settings)
+
 def should_enable_faststart(settings):
     # DISABLED v0.9.4: +faststart causes 10 min 117 Mbps random copy on 1000+ MB/s SSDs
     return False
@@ -1245,7 +1413,6 @@ def append_output_file_args(cmd, output_path, settings=None, log_callback=None):
     # external drives. 0 lets the OS merge packets into large sequential
     # writes; the file is still fully flushed on close.
     cmd.extend(['-flush_packets', '0'])
-    cmd.extend(['-fflags', '+genpts+igndts'])
     # REMOVED: '-preset', 'ultrafast' was being appended here, AFTER the real encoder
     # preset (e.g. p7 + lossless tune) was already set earlier in the command. FFmpeg
     # takes the last occurrence of a repeated flag, so this was silently overriding
@@ -1310,23 +1477,23 @@ def build_nvenc_cbr_args(settings, fps_value=None, is_zero_copy=False):
             if codec == 'h264_nvenc':
                 base.extend(['-lossless', '1'])
         else:
-            # FULL RESTORE: Use custom B-Frames from full export panel if provided
-            custom_bf = settings.get('b_frames')
-            if custom_bf is not None and isinstance(custom_bf, int) and 0 <= custom_bf <= 4:
-                bf_val = str(custom_bf)
-                base.extend(['-bf', bf_val])
-            else:
-                if bitrate_kbps > 300000 or (export_target_index == 0 and codec == 'hevc_nvenc'):
-                    base.extend(['-bf', '2'])
-                else:
-                    base.extend(['-bf', '3'])
-
             if is_zero_copy:
                 # CRITICAL FIX: Disable NVENC internal frame buffering (delay 0) - notoriously
                 # deadlocks zero-copy CUDA surfaces for 30+ seconds waiting for VFR references
-                # to resolve. Only needed when actually on the zero-copy CUDA path (see above).
-                base.extend(['-delay', '0', '-spatial-aq', '1'])
+                # to resolve. Pair with -bf 0 so NVENC doesn't conflict reordering B-frames
+                # against zero reordering delay.
+                base.extend(['-bf', '0', '-delay', '0', '-spatial-aq', '1'])
             else:
+                # FULL RESTORE: Use custom B-Frames from full export panel if provided
+                custom_bf = settings.get('b_frames')
+                if custom_bf is not None and isinstance(custom_bf, int) and 0 <= custom_bf <= 4:
+                    bf_val = str(custom_bf)
+                    base.extend(['-bf', bf_val])
+                else:
+                    if bitrate_kbps > 300000 or (export_target_index == 0 and codec == 'hevc_nvenc'):
+                        base.extend(['-bf', '2'])
+                    else:
+                        base.extend(['-bf', '3'])
                 base.extend(['-spatial-aq', '1'])
 
     if rate_control == 'cbr':
@@ -1397,7 +1564,7 @@ def _map_wheel_xy_to_rgb(x, y):
     b = -0.5 * x - 0.866 * y
     return r, g, b
 
-def build_video_filters_from_settings(settings):
+def build_video_filters_from_settings(settings, for_preview=False):
     """Shared FFmpeg filter chain for export and live MPV preview."""
     filters = []
 
@@ -1406,17 +1573,17 @@ def build_video_filters_from_settings(settings):
         # FIX v0.9.4f: MULTI-THREADING - hqdn3d is single-threaded, user wants CPU/GPU sharing
         # Code 4294967274 = -22 Invalid arg = my previous scale_cuda inside bg6 was wrong
         # Simple fix: use threads=0 for hqdn3d which enables multi-threading where possible, or nlmeans which is threaded
-        is_10bit = settings.get('pixel_format', 1) == 1 and settings.get('video_codec', '') != 'h264_nvenc'
+        is_10bit = (not for_preview) and settings.get('pixel_format', 1) == 1 and settings.get('video_codec', '') != 'h264_nvenc'
         
         # Multi-threaded options - hqdn3d with threads=0 uses all cores for spatial part
         # nlmeans is threaded, atadenoise is threaded
         vals = ['', 
-                'hqdn3d=1.5:1.5:6:6:threads=0', 
-                'hqdn3d=2:2:8:8:threads=0', 
-                'hqdn3d=3:3:10:10:threads=0',
-                'hqdn3d=4:4:12:12:threads=0', 
-                'hqdn3d=6:6:15:15:threads=0', 
-                'hqdn3d=8:8:18:18:threads=0']
+                'hqdn3d=1.5:1.5:6:6', 
+                'hqdn3d=2:2:8:8', 
+                'hqdn3d=3:3:10:10',
+                'hqdn3d=4:4:12:12', 
+                'hqdn3d=6:6:15:15', 
+                'hqdn3d=8:8:18:18']
         
         if denoise < len(vals) and vals[denoise]:
             if is_10bit:
@@ -1588,6 +1755,32 @@ def detect_hardware_capabilities():
         caps['amf_h264'] = 'h264_amf' in enc_text; caps['amf_hevc'] = 'hevc_amf' in enc_text; caps['amf_av1'] = 'av1_amf' in enc_text
         caps['qsv_h264'] = 'h264_qsv' in enc_text; caps['qsv_hevc'] = 'hevc_qsv' in enc_text; caps['qsv_av1'] = 'av1_qsv' in enc_text
         caps['vaapi_h264'] = 'h264_vaapi' in enc_text; caps['vaapi_hevc'] = 'hevc_vaapi' in enc_text; caps['vaapi_av1'] = 'av1_vaapi' in enc_text
+        # Check physically installed GPUs on Windows so compiled-in FFmpeg
+        # encoders for missing vendors are filtered out (multi-GPU rigs with
+        # e.g. both NVIDIA dGPU and AMD iGPU keep both).
+        _gpu_names = []
+        if os.name == 'nt':
+            try:
+                _ps = subprocess.run(
+                    ['powershell', '-NoProfile', '-Command',
+                     'Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name'],
+                    capture_output=True, text=True, timeout=3,
+                    creationflags=subprocess.CREATE_NO_WINDOW
+                )
+                _gpu_names = [ln.strip().lower() for ln in (_ps.stdout or '').splitlines() if ln.strip()]
+            except Exception:
+                _gpu_names = []
+        if _gpu_names:
+            _has_nv_hw = caps['nvidia_smi'] or any('nvidia' in n or 'geforce' in n or 'rtx' in n or 'gtx' in n for n in _gpu_names)
+            _has_amd_hw = any('amd' in n or 'radeon' in n for n in _gpu_names)
+            _has_intel_hw = any('intel' in n or 'uhd' in n or 'iris' in n or 'arc ' in n for n in _gpu_names)
+            if not _has_nv_hw:
+                caps['nvenc_h264'] = caps['nvenc_hevc'] = caps['nvenc_av1'] = False
+            if not _has_amd_hw:
+                caps['amf_h264'] = caps['amf_hevc'] = caps['amf_av1'] = False
+            if not _has_intel_hw:
+                caps['qsv_h264'] = caps['qsv_hevc'] = caps['qsv_av1'] = False
+            caps['gpu_adapters'] = _gpu_names
         caps['nvidia'] = caps['nvenc_h264'] or caps['nvenc_hevc'] or caps['nvenc_av1'] or caps['nvidia_smi']
         caps['amd'] = caps['amf_h264'] or caps['amf_hevc'] or caps['amf_av1'] or caps['vaapi_h264']
         caps['intel'] = caps['qsv_h264'] or caps['qsv_hevc'] or caps['qsv_av1']
@@ -2111,6 +2304,17 @@ def _fep_preview_log_path():
         return ''
 
 def _safe_mpv_prop(_m, _n):
+    # python-mpv's mpv[name] is the *option* API (it reads options/<name>),
+    # so properties like hwdec-current must go through attribute access,
+    # which is python-mpv's property API.
+    try:
+        return getattr(_m, str(_n).replace('-', '_'))
+    except Exception as _e:
+        return '?(err=%r)' % (_e,)
+
+
+def _safe_mpv_opt(_m, _n):
+    """Read an mpv *option* (mpv[name]); the opposite of _safe_mpv_prop."""
     try:
         return _m[_n]
     except Exception as _e:
@@ -2283,6 +2487,393 @@ class _SwPreviewWidget(QWidget):
             pass
 
 
+_FX_GL_VERT = """#version 130
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+    v_uv = a_pos * 0.5 + 0.5;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"""
+
+_FX_GL_FRAG = """#version 130
+uniform vec4 u_video;
+uniform vec2 u_vres;
+uniform vec4 u_area;
+uniform float u_time;
+uniform sampler2D u_mask;
+uniform vec3 u_color;
+uniform float u_gain;
+uniform float u_pink;
+uniform float u_speed;
+uniform float u_seed;
+uniform float u_intensity;
+uniform float u_shooting;
+uniform float u_bg_only;
+uniform float u_premul;
+in vec2 v_uv;
+out vec4 fragColor;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+void main() {
+    vec2 uv = (v_uv - u_video.xy) / u_video.zw;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+        fragColor = vec4(0.0);
+        return;
+    }
+    float t = u_time;
+    float speed = clamp(u_speed, 0.0, 1.0);
+    float inten = clamp(u_intensity, 0.0, 1.0);
+    float motion = mix(0.45, 2.10, speed);
+
+    // Sparse, irregular four-point stars.  Higher intensity adds density,
+    // size and brightness; the field still drifts as one so the sky moves
+    // during playback instead of strobing in place.
+    float cell = max(16.0, min(u_vres.x, u_vres.y) * mix(0.033, 0.026, inten));
+    vec2 field = vec2(sin(t * 0.33 * motion + 1.3),
+                      cos(t * 0.27 * motion + 0.7)) * cell * 0.95;
+    vec2 p = uv * u_vres + field;
+    vec2 base = floor(p / cell);
+    float gate = mix(0.965, 0.82, inten);
+    // A meteor composite wants a sparse sky: too many background stars turn
+    // the shot into snow and compete with the streaks.  Sparkles stay denser.
+    gate = mix(gate, mix(0.992, 0.952, inten), u_shooting);
+    float acc = 0.0;
+    for (int j = -2; j <= 2; j++) {
+        for (int i = -2; i <= 2; i++) {
+            vec2 c = base + vec2(float(i), float(j));
+            float h = hash21(c + u_seed * 0.001);
+            if (h < gate) continue;
+            float h2 = hash21(c + 1.37);
+            float h3 = hash21(c + 2.91);
+            float h4 = hash21(c + 4.13);
+            float h5 = hash21(c + 5.71);
+            vec2 jitter = vec2(hash21(c + 7.13), hash21(c + 8.71));
+            vec2 sp = (c + 0.14 + jitter * 0.72) * cell;
+            sp += vec2(sin(t * 0.16 * motion + c.y * 0.7),
+                       cos(t * 0.13 * motion + c.x * 0.9)) * cell * 0.55;
+            vec2 d = p - sp;
+            float big = smoothstep(0.82, 0.98, h4);
+            float sz = mix(0.65, 1.15, h2) * mix(1.0, 1.25, big);
+            float rr = dot(d, d) / (cell * cell * sz * sz);
+            float tw = 0.52 + 0.48 * sin(t * (0.45 + 0.70 * speed)
+                                          + h * 41.0 + h2 * 6.0);
+            float core = exp(-rr / 0.038);
+            float armLen = cell * mix(0.24, 0.50, h3) * mix(0.9, 1.15, big);
+            float armW = max(0.80, cell * 0.024);
+            float armX = exp(-abs(d.x) / max(1.0, armLen))
+                       * exp(-abs(d.y) / armW);
+            float armY = exp(-abs(d.y) / max(1.0, armLen))
+                       * exp(-abs(d.x) / armW);
+            // Keep each star's bloom local.  A wider halo makes neighbouring
+            // sprites overlap into visible rectangular patches on a flat sky.
+            float halo = exp(-rr / 0.075) * mix(0.22, 0.12, u_shooting);
+            float bright = mix(0.55, 1.30, h5) * mix(1.0, 1.30, big);
+            acc += (core * 2.0 + (armX + armY) * 2.2 + halo) * tw * bright;
+        }
+    }
+
+    // Shooting stars are events, not a repeating diagonal texture.  Count,
+    // trail length, period and direction vary per star; Intensity makes more
+    // and longer meteors, Speed makes them cross faster.
+    if (u_shooting > 0.5) {
+        float count = 1.0 + 4.0 * inten;
+        for (int k = 0; k < 8; k++) {
+            float fk = float(k);
+            if (fk >= count) break;
+            float h1 = hash21(vec2(fk + 7.3, u_seed * 0.003 + 1.7));
+            float h2 = hash21(vec2(fk + 11.7, u_seed * 0.005 + 4.1));
+            float h3 = hash21(vec2(fk + 23.1, u_seed * 0.007 + 9.3));
+            float h4 = hash21(vec2(fk + 31.9, u_seed * 0.011 + 2.2));
+            float h5 = hash21(vec2(fk + 47.3, u_seed * 0.013 + 6.4));
+            float period = mix(4.2, 8.0, h1) / mix(0.55, 1.80, speed);
+            float ph = fract(t / period + h2);
+            float dirSign = h5 < 0.72 ? 1.0 : -1.0;
+            float y0 = 0.08 + 0.84 * h4;
+            float slope = (h3 - 0.5) * 0.90;
+            vec2 start = vec2(dirSign > 0.0 ? -0.22 : 1.22, y0);
+            vec2 end = vec2(dirSign > 0.0 ? 1.22 : -0.22,
+                            clamp(y0 + slope, -0.10, 1.10));
+            vec2 head = mix(start, end, ph);
+            vec2 dir = normalize(end - start);
+            vec2 dd = uv - head;
+            float along = dot(dd, dir);
+            float across = dot(dd, vec2(-dir.y, dir.x));
+            float trailLen = mix(0.05, 0.28, inten)
+                           * mix(0.55, 1.35, speed) * mix(0.70, 1.25, h1);
+            float trailW = mix(0.0012, 0.0044, inten) * mix(0.75, 1.25, h3);
+            float tail = step(along, 0.0)
+                       * exp(along / trailLen)
+                       * exp(-abs(across) / trailW);
+            float headGlow = exp(-dot(dd, dd) / (trailW * trailW * 18.0));
+            float fade = smoothstep(0.0, 0.06, ph)
+                       * (1.0 - smoothstep(0.82, 1.0, ph));
+            acc += (tail * 2.3 + headGlow * 3.2) * fade;
+        }
+    }
+
+    vec2 uvTop = vec2(uv.x, 1.0 - uv.y);
+    vec3 starCol = mix(u_color, vec3(1.0), 0.45);
+    vec3 washCol = mix(vec3(1.0, 0.48, 0.74), u_color, 0.35);
+    vec2 ctr = u_area.z > 0.0 ? u_area.xy + u_area.zw * 0.5 : vec2(0.5);
+    float wrad = u_area.z > 0.0 ? max(u_area.z, u_area.w) * 0.68 : 0.62;
+    float wash = (u_bg_only > 0.5 && u_area.z <= 0.0)
+        ? smoothstep(0.18, 0.85, length((uvTop - vec2(0.5)) * vec2(0.95, 1.1)))
+        : smoothstep(1.0, 0.0, length((uvTop - ctr) / wrad));
+    wash *= u_pink * (0.82 + 0.18 * sin(t * 1.35 + 0.7));
+    float bgWeight = (u_bg_only > 0.5 && u_area.z <= 0.0)
+        ? mix(0.22, 1.0, smoothstep(0.16, 0.62, length((uvTop - vec2(0.5)) * vec2(0.92, 1.08))))
+        : 1.0;
+    float m = texture(u_mask, uvTop).r;
+    float star = min(acc, 5.0);
+    vec3 effect = starCol * star * bgWeight + washCol * wash * 0.46;
+    effect *= m * u_gain;
+    // Subtle sub-LSB interleaved gradient dither removes 8-bit banding/grain
+    // in faint star halos and the radial pink wash without adding visible noise.
+    float dither = (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    effect = max(vec3(0.0), effect + vec3(dither));
+    float a = clamp(max(effect.r, max(effect.g, effect.b)), 0.0, 1.0);
+    vec3 outCol = u_premul > 0.5
+        ? min(effect, vec3(1.0))
+        : (a > 0.0005 ? min(effect / a, vec3(1.0)) : vec3(0.0));
+    fragColor = vec4(outCol, a);
+}
+"""
+
+
+class _FxGLPainter:
+    """GPU FX overlay (Shooting Stars) rendered to an offscreen image.
+
+    The star field, four-point sprites, drift, twinkle and pink wash are all
+    generated in the fragment shader at the video's full resolution and frame
+    rate. Area, cut-outs and face protection come in as a small grayscale mask
+    texture; the CPU only repaints that mask when its boxes change.
+    """
+
+    def __init__(self):
+        self.prog = None
+        self.vbo = None
+        self.err = None
+        self.layer_tex = {}
+
+    def prune(self, keep_keys):
+        """Destroy layer textures no longer referenced by an active state."""
+        keep = set(keep_keys or ())
+        for key in list(self.layer_tex):
+            if key in keep:
+                continue
+            ent = self.layer_tex.pop(key, None)
+            try:
+                if ent is not None:
+                    ent[0].destroy()
+            except Exception:
+                pass
+
+    def destroy(self):
+        self.prune(set())
+        try:
+            if self.vbo is not None:
+                self.vbo.destroy()
+        except Exception:
+            pass
+        self.vbo = None
+        self.prog = None
+
+    def ensure(self):
+        if self.prog is not None:
+            return True
+        if self.err:
+            return False
+        try:
+            import struct
+            from PyQt6.QtOpenGL import (QOpenGLShader, QOpenGLShaderProgram,
+                                        QOpenGLBuffer)
+            prog = QOpenGLShaderProgram()
+            if not prog.addShaderFromSourceCode(
+                    QOpenGLShader.ShaderTypeBit.Vertex, _FX_GL_VERT):
+                raise RuntimeError('vertex: ' + prog.log())
+            if not prog.addShaderFromSourceCode(
+                    QOpenGLShader.ShaderTypeBit.Fragment, _FX_GL_FRAG):
+                raise RuntimeError('fragment: ' + prog.log())
+            prog.bindAttributeLocation('a_pos', 0)
+            if not prog.link():
+                raise RuntimeError('link: ' + prog.log())
+            vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
+            if not vbo.create():
+                raise RuntimeError('VBO create failed')
+            vbo.bind()
+            data = struct.pack('8f', -1, -1, 1, -1, -1, 1, 1, 1)
+            vbo.allocate(data, len(data))
+            vbo.release()
+            self.prog = prog
+            self.vbo = vbo
+            return True
+        except Exception as exc:
+            self.err = str(exc)
+            return False
+
+    def _texture(self, state):
+        try:
+            from PyQt6.QtOpenGL import QOpenGLTexture
+        except Exception:
+            return None
+        key = str(state.get('id') or 'fx')
+        img = state.get('mask')
+        sig = state.get('mask_key')
+        ent = self.layer_tex.get(key)
+        if ent is None:
+            if img is None:
+                return None
+            tex = QOpenGLTexture(img)
+            tex.setMinMagFilters(QOpenGLTexture.Filter.Linear,
+                                 QOpenGLTexture.Filter.Linear)
+            tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+            self.layer_tex[key] = [tex, sig, img.size()]
+            return tex
+        tex, old_sig, old_size = ent
+        if img is not None and sig != old_sig:
+            try:
+                if img.size() == old_size:
+                    tex.setData(img)
+                else:
+                    tex.destroy()
+                    tex = QOpenGLTexture(img)
+                    tex.setMinMagFilters(QOpenGLTexture.Filter.Linear,
+                                         QOpenGLTexture.Filter.Linear)
+                    tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+                ent[0], ent[1], ent[2] = tex, sig, img.size()
+            except Exception:
+                try:
+                    tex.destroy()
+                except Exception:
+                    pass
+                tex = QOpenGLTexture(img)
+                tex.setMinMagFilters(QOpenGLTexture.Filter.Linear,
+                                     QOpenGLTexture.Filter.Linear)
+                tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+                self.layer_tex[key] = [tex, sig, img.size()]
+        return tex
+
+
+    def render(self, functions, states, w, h, video_rect, video_res):
+        if not self.ensure() or self.prog is None or not states:
+            return False
+        try:
+            from PyQt6.QtGui import QVector2D, QVector3D, QVector4D
+            functions.glViewport(0, 0, w, h)
+            functions.glDisable(0x0B71)   # depth
+            functions.glDisable(0x0B44)   # cull
+            functions.glDisable(0x0C11)   # scissor
+            functions.glDisable(0x0B90)   # stencil
+            functions.glEnable(0x0BE2)    # blend
+            functions.glBlendFunc(0x0001, 0x0303)  # premultiplied
+            self.prog.bind()
+            self.prog.setUniformValue('u_video', QVector4D(*video_rect))
+            self.prog.setUniformValue('u_vres', QVector2D(*video_res))
+            self.vbo.bind()
+            self.prog.enableAttributeArray(0)
+            self.prog.setAttributeBuffer(0, 0x1406, 0, 2, 2 * 4)
+            for state in states:
+                tex = self._texture(state)
+                if tex is None:
+                    continue
+                area = state.get('area') or (0.0, 0.0, 0.0, 0.0)
+                self.prog.setUniformValue('u_area', QVector4D(*area))
+                self.prog.setUniformValue('u_time', float(state.get('time', 0.0)))
+                self.prog.setUniformValue(
+                    'u_color', QVector3D(*state.get('color', (1.0, 0.9, 1.0))))
+                self.prog.setUniformValue('u_gain', float(state.get('gain', 1.0)))
+                self.prog.setUniformValue('u_pink', float(state.get('pink', 0.35)))
+                self.prog.setUniformValue('u_speed', float(state.get('speed', 0.5)))
+                self.prog.setUniformValue('u_seed', float(state.get('seed', 1.0)))
+                self.prog.setUniformValue('u_intensity', float(state.get('intensity', 0.55)))
+                self.prog.setUniformValue('u_shooting',
+                                          float(state.get('shooting', 0.0)))
+                self.prog.setUniformValue('u_bg_only',
+                                          float(state.get('bg_only', 1.0)))
+                self.prog.setUniformValue('u_premul',
+                                          float(state.get('premul', 1.0)))
+                functions.glActiveTexture(0x84C0)
+                tex.bind(0)
+                self.prog.setUniformValue('u_mask', 0)
+                functions.glDrawArrays(0x0005, 0, 4)
+                tex.release()
+            functions.glBindTexture(0x0DE1, 0)
+            self.prog.disableAttributeArray(0)
+            self.vbo.release()
+            functions.glBindBuffer(0x8892, 0)
+            self.prog.release()
+            functions.glUseProgram(0)
+            functions.glDisable(0x0BE2)
+            return True
+        except Exception as exc:
+            self.err = str(exc)
+            try:
+                self.prog.release()
+            except Exception:
+                pass
+            try:
+                functions.glDisable(0x0BE2)
+            except Exception:
+                pass
+            return False
+
+
+class _FxOverlayWidget(QWidget):
+    """Transparent child that paints the GPU-rendered sparkle frame.
+
+    Qt composites a raster child with alpha over an OpenGL parent correctly,
+    while a raw OpenGL child is always treated as opaque.  The star pass still
+    runs on the GPU in the video widget's context; only the finished RGBA
+    frame is handed to this widget, so libmpv's framebuffer is never touched.
+    """
+
+    def __init__(self, host):
+        super().__init__(host)
+        self._image = None
+        self._owner = None
+        try:
+            from PyQt6.QtCore import Qt as _Qt
+            self.setAttribute(_Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self.setAttribute(_Qt.WidgetAttribute.WA_NoSystemBackground, True)
+            self.setAttribute(_Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        except Exception:
+            pass
+        self.setAutoFillBackground(False)
+        self.hide()
+
+    def set_image(self, image, owner=None):
+        self._image = image
+        self._owner = owner
+        if image is None:
+            self.hide()
+        else:
+            if not self.isVisible():
+                self.show()
+                self.raise_()
+            self.update()
+
+    def paintEvent(self, ev):
+        img = self._image
+        from PyQt6.QtGui import QPainter, QColor
+        painter = QPainter(self)
+        try:
+            painter.setCompositionMode(
+                QPainter.CompositionMode.CompositionMode_Source)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
+            if img is not None and not img.isNull():
+                painter.setCompositionMode(
+                    QPainter.CompositionMode.CompositionMode_SourceOver)
+                painter.drawImage(self.rect(), img)
+        finally:
+            painter.end()
+
+
 class _EmbeddedMpvGLWidget(_QOpenGLWidgetBase):
     """libmpv render-API target. No wid/reparenting, so Wayland/Hyprland-safe.
 
@@ -2304,6 +2895,7 @@ class _EmbeddedMpvGLWidget(_QOpenGLWidgetBase):
             _fmt.setProfile(_QSF.OpenGLContextProfile.CompatibilityProfile)
             _fmt.setDepthBufferSize(24)
             _fmt.setStencilBufferSize(8)
+            _fmt.setSwapInterval(0)
             self.setFormat(_fmt)
         except Exception as _e:
             _fep_log('[fep-preview] setFormat(desktop GL) skipped:', _e)
@@ -2345,6 +2937,440 @@ class _EmbeddedMpvGLWidget(_QOpenGLWidgetBase):
             _fep_log('[fep-preview] WGL loader unavailable:', _e)
         self.setMinimumSize(320, 180)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        # R79: repaint watchdog. The frame->repaint link has now failed
+        # silently twice (R78's dead signal connect, then again in the
+        # field), leaving mpv decoding with audio playing while the picture
+        # stayed frozen until a forced repaint. This timer forces a paint at
+        # display rate while the widget is on screen, so the picture cannot
+        # freeze even if update_cb or the signal wiring is lost. Qt coalesces
+        # duplicate update() calls, so the normal chain costs nothing extra.
+        self._frame_ready.connect(self.update, Qt.ConnectionType.QueuedConnection)
+        self._last_paint_t = 0.0
+        self._last_gap_log_t = 0.0
+        self._pump_timer = QTimer(self)
+        self._pump_timer.setInterval(500)
+        self._pump_timer.timeout.connect(self._pump_tick)
+        self._pump_tick_count = 0
+        self._pump_last_paints = 0
+        self._render_err_logged = False
+        self._shutting_down = False
+        self._frame_pending = False
+        # R79 health watch: if a PLAYING preview manages fewer than 10 paints
+        # per 5 s, say so loudly in the log instead of freezing in silence.
+        self._rate_t0 = 0.0
+        self._rate_base = 0
+        # GPU FX overlay: the app sets the active Shooting states, and paintGL
+        # draws them over mpv's frame at the video's full resolution/fps.
+        self._fx_gl_state = []
+        self._fx_gl_painter = None
+        self._fx_gl_fn = None
+        self._fx_gl_failed = False
+        self._fx_gl_fail_cb = None
+        self._fx_overlay = None
+        self._fx_wall_t0 = time.monotonic()
+        self._fx_bind_fn = None
+        self._fx_bind_raw = None
+
+    def fx_gpu_available(self):
+        """True when this widget can draw the GPU FX overlay."""
+        return bool(_HAS_QOGL and not self._sw_mode
+                    and self._init_error is None and not self._fx_gl_failed)
+
+    def set_fx_gl_fail_callback(self, cb):
+        self._fx_gl_fail_cb = cb
+
+    def _ensure_fx_overlay(self):
+        ov = getattr(self, '_fx_overlay', None)
+        if ov is None and _HAS_QOGL and not getattr(self, '_sw_mode', False):
+            try:
+                ov = _FxOverlayWidget(self)
+                ov.setGeometry(self.rect())
+                self._fx_overlay = ov
+            except Exception as exc:
+                _fep_log('[fep-preview] GPU overlay create failed:', repr(exc))
+                self._fx_gl_failed = True
+                try:
+                    self._fx_gl_state = []
+                except Exception:
+                    pass
+                cb = getattr(self, '_fx_gl_fail_cb', None)
+                if callable(cb):
+                    try:
+                        QTimer.singleShot(0, cb)
+                    except Exception:
+                        pass
+                ov = None
+        return ov
+
+    def set_fx_gl_state(self, states):
+        """Layer states for the transparent GPU Shooting overlay."""
+        try:
+            if getattr(self, '_fx_gl_failed', False):
+                self._fx_gl_state = []
+                ov = getattr(self, '_fx_overlay', None)
+                if ov is not None:
+                    ov.set_image(None)
+                return
+            new_states = list(states or [])
+            was_empty = not bool(self._fx_gl_state)
+            is_empty = not bool(new_states)
+            if was_empty and is_empty:
+                return
+            self._fx_gl_state = new_states
+            ov = (self._ensure_fx_overlay() if self._fx_gl_state
+                  else getattr(self, '_fx_overlay', None))
+            if ov is not None:
+                if self._fx_gl_state:
+                    ov.setGeometry(self.rect())
+                    ov.show()
+                    ov.raise_()
+                else:
+                    ov.set_image(None)
+            paused = self._mpv_is_paused()
+            if paused or was_empty != is_empty:
+                self.update()
+                if paused:
+                    try:
+                        self.repaint()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def resizeEvent(self, ev):
+        try:
+            super().resizeEvent(ev)
+        except Exception:
+            pass
+        ov = getattr(self, '_fx_overlay', None)
+        if ov is not None:
+            try:
+                ov.setGeometry(self.rect())
+            except Exception:
+                pass
+
+    def _ensure_fx_gl_fn(self):
+        # 2.0 covers the offscreen pass; framebuffer binding for Qt's widget
+        # target is handled by _bind_fx_widget_fbo (4.1 core, best effort).
+        if self._fx_gl_fn is None:
+            try:
+                from PyQt6.QtOpenGL import QOpenGLFunctions_2_0
+                fn = QOpenGLFunctions_2_0()
+                if not fn.initializeOpenGLFunctions():
+                    return None
+                self._fx_gl_fn = fn
+            except Exception:
+                return None
+        return self._fx_gl_fn
+
+
+    def _bind_fx_widget_fbo(self):
+        """Bind the QOpenGLWidget's own FBO.
+
+        QOpenGLFramebufferObject.release() binds FBO 0.  Restore Qt's target
+        with the driver's glBindFramebuffer (GL 3.0+, so it works on Mesa 3.3
+        as well as the Windows 4.x path), with a 4.1 wrapper as fallback.
+        """
+        try:
+            import ctypes as _ct
+            if self._fx_bind_raw is None:
+                ctx = self.context()
+                addr = ctx.getProcAddress(b'glBindFramebuffer') if ctx else 0
+                if addr:
+                    self._fx_bind_raw = _ct.CFUNCTYPE(
+                        None, _ct.c_uint, _ct.c_uint)(int(addr))
+            if self._fx_bind_raw is not None:
+                self._fx_bind_raw(0x8D40,
+                                  int(self.defaultFramebufferObject()))
+                return True
+        except Exception:
+            pass
+        try:
+            from PyQt6.QtOpenGL import QOpenGLFunctions_4_1_Core
+            if self._fx_bind_fn is None:
+                bf = QOpenGLFunctions_4_1_Core()
+                if not bf.initializeOpenGLFunctions():
+                    return False
+                self._fx_bind_fn = bf
+            self._fx_bind_fn.glBindFramebuffer(
+                0x8D40, int(self.defaultFramebufferObject()))
+            return True
+        except Exception:
+            return False
+
+    def _clear_fx_target(self, w, h):
+        """Clear the video target (the widget FBO is current in paintGL)."""
+        fn = self._ensure_fx_gl_fn()
+        if fn is None:
+            return False
+        try:
+            fn.glDisable(0x0C11)   # scissor
+            fn.glDisable(0x0B90)   # stencil
+            fn.glColorMask(True, True, True, True)
+            fn.glViewport(0, 0, w, h)
+            fn.glClearColor(0.0, 0.0, 0.0, 1.0)
+            fn.glClear(0x4000)
+            return True
+        except Exception:
+            return False
+
+
+    def _render_mpv_direct(self, w, h, fbo):
+        try:
+            self._ctx.render(flip_y=True, block_for_target_time=False,
+                             opengl_fbo={'w': w, 'h': h, 'fbo': fbo})
+        except TypeError:
+            try:
+                self._ctx.render(flip_y=True, opengl_fbo={'w': w, 'h': h, 'fbo': fbo})
+            except TypeError:
+                try:
+                    self._ctx.render({'w': w, 'h': h, 'fbo': fbo})
+                except Exception:
+                    pass
+
+
+
+    def _render_fx_direct(self, w, h, fbo):
+        """Render GPU FX layers directly onto QOpenGLWidget's FBO (zero GPU->CPU readback)."""
+        if not self._fx_gl_state or self._fx_gl_failed:
+            return False
+        try:
+            fn = self._ensure_fx_gl_fn()
+            if fn is None:
+                return False
+            vw = vh = 0
+            try:
+                parent = self.parent()
+                getter = getattr(parent, 'video_out_size', None)
+                if callable(getter):
+                    vw, vh = getter()
+                if not vw or not vh:
+                    vw, vh = parent.video_params_size()
+            except Exception:
+                pass
+            if not vw or not vh:
+                try:
+                    params = (getattr(self._mpv, 'video_out_params', None)
+                              or getattr(self._mpv, 'video_params', None) or {})
+                    vw = int(params.get('w') or params.get('dw') or 0)
+                    vh = int(params.get('h') or params.get('dh') or 0)
+                except Exception:
+                    vw = vh = 0
+            if vw <= 0 or vh <= 0:
+                return False
+            fit = min(w / float(vw), h / float(vh))
+            dw, dh = vw * fit, vh * fit
+            dx, dy = (w - dw) / 2.0, (h - dh) / 2.0
+            rect = (dx / float(w), dy / float(h), dw / float(w), dh / float(h))
+            now = fx_media_clock(
+                getattr(self, '_mpv', None),
+                float(getattr(self, '_position_ms', 0) or 0) / 1000.0)
+            states = []
+            for st in self._fx_gl_state:
+                cur = dict(st)
+                cur['time'] = now
+                states.append(cur)
+            if self._fx_gl_painter is None:
+                self._fx_gl_painter = _FxGLPainter()
+            self._fx_gl_painter.prune({str(st.get('id')) for st in states})
+            self._bind_fx_widget_fbo()
+            return bool(self._fx_gl_painter.render(fn, states, w, h, rect, (vw, vh)))
+        except Exception:
+            return False
+
+    def _render_fx_image(self, w, h):
+        """Render the GPU FX layers (Shooting Stars) to an offscreen RGBA image.
+
+        A dedicated FBO is used; libmpv's framebuffer is never touched, so
+        nothing can be baked into mpv's cached frames.
+        """
+        if not self._fx_gl_state or self._fx_gl_failed:
+            return None
+        try:
+            fn = self._ensure_fx_gl_fn()
+            if fn is None:
+                raise RuntimeError('QOpenGLFunctions init failed')
+            from PyQt6.QtOpenGL import QOpenGLFramebufferObject
+            from PyQt6.QtGui import QImage
+            vw = vh = 0
+            try:
+                parent = self.parent()
+                getter = getattr(parent, 'video_out_size', None)
+                if callable(getter):
+                    vw, vh = getter()
+                if not vw or not vh:
+                    vw, vh = parent.video_params_size()
+            except Exception:
+                pass
+            if not vw or not vh:
+                try:
+                    params = (getattr(self._mpv, 'video_out_params', None)
+                              or getattr(self._mpv, 'video_params', None) or {})
+                    vw = int(params.get('w') or params.get('dw') or 0)
+                    vh = int(params.get('h') or params.get('dh') or 0)
+                except Exception:
+                    vw = vh = 0
+            if vw <= 0 or vh <= 0:
+                return None
+            fit = min(w / float(vw), h / float(vh))
+            dw, dh = vw * fit, vh * fit
+            dx, dy = (w - dw) / 2.0, (h - dh) / 2.0
+            rect = (dx / float(w), dy / float(h),
+                    dw / float(w), dh / float(h))
+            now = fx_media_clock(
+                getattr(self, '_mpv', None),
+                float(getattr(self, '_position_ms', 0) or 0) / 1000.0)
+            states = []
+            for st in self._fx_gl_state:
+                cur = dict(st)
+                # Media time, not a wall clock: pausing the video must pause
+                # the stars on the exact frame under the playhead.
+                cur['time'] = now
+                states.append(cur)
+            if self._fx_gl_painter is None:
+                self._fx_gl_painter = _FxGLPainter()
+            self._fx_gl_painter.prune({str(st.get('id')) for st in states})
+            fbo = getattr(self, '_fx_image_fbo', None)
+            if fbo is None or fbo.width() != w or fbo.height() != h:
+                try:
+                    if fbo is not None:
+                        fbo.release()
+                except Exception:
+                    pass
+                fbo = QOpenGLFramebufferObject(
+                    w, h, QOpenGLFramebufferObject.Attachment.NoAttachment)
+                self._fx_image_fbo = fbo
+            fbo.bind()
+            try:
+                fn.glDisable(0x0C11)
+                fn.glDisable(0x0B90)
+                fn.glColorMask(True, True, True, True)
+                fn.glViewport(0, 0, w, h)
+                fn.glClearColor(0.0, 0.0, 0.0, 0.0)
+                fn.glClear(0x4000)
+                ok = self._fx_gl_painter.render(
+                    fn, states, w, h, rect, (vw, vh))
+            finally:
+                fbo.release()
+            # QOpenGLFramebufferObject.release() binds the window FBO, not
+            # the QOpenGLWidget's.  Put the widget target back for Qt.
+            try:
+                self._bind_fx_widget_fbo()
+            except Exception:
+                pass
+            if not ok:
+                raise RuntimeError(self._fx_gl_painter.err or 'GPU overlay render failed')
+            img = fbo.toImage()
+            if img.isNull():
+                raise RuntimeError('empty GPU readback')
+            # The shader writes premultiplied alpha; reinterpret the buffer
+            # in place (no second full-frame copy).  The overlay takes the
+            # owning QImage so the view stays valid for as long as it is shown.
+            view = QImage(
+                img.constBits(), img.width(), img.height(), img.bytesPerLine(),
+                QImage.Format.Format_RGBA8888_Premultiplied)
+            return view, img
+        except Exception as exc:
+            self._fx_gl_failed = True
+            _fep_log('[fep-preview] GPU sparkle failed:', repr(exc))
+            try:
+                self._fx_gl_state = []
+            except Exception:
+                pass
+            ov = getattr(self, '_fx_overlay', None)
+            if ov is not None:
+                try:
+                    ov.set_image(None)
+                except Exception:
+                    pass
+            cb = self._fx_gl_fail_cb
+            if callable(cb):
+                try:
+                    QTimer.singleShot(0, cb)
+                except Exception:
+                    pass
+            return None
+
+    # -- R79: frame pump + self-healing wiring --------------------------
+    def _on_mpv_frame(self):
+        """mpv's update callback: wake paintGL immediately via Qt's event queue."""
+        if self._shutting_down:
+            return
+        self._frame_pending = True
+        try:
+            self._frame_ready.emit()
+        except Exception:
+            pass
+
+    def _mpv_is_paused(self):
+        try:
+            p = getattr(self._mpv, 'pause', None)
+            return True if p is None else bool(p)
+        except Exception:
+            return True
+
+    def _pump_tick(self):
+        """500ms safety watchdog: recovers only if update_cb stopped firing."""
+        try:
+            if self._shutting_down or self._sw_mode or self._ctx is None:
+                return
+            self._pump_tick_count += 1
+            paints_now = getattr(self, '_paint_calls', 0)
+            last_paints = getattr(self, '_pump_last_paints', 0)
+            self._pump_last_paints = paints_now
+            pending = bool(self._frame_pending)
+            paused = self._mpv_is_paused()
+            if pending or (not paused and paints_now == last_paints):
+                self._ensure_frame_wiring()
+                self.update()
+            now = time.time()
+            if not self._rate_t0:
+                self._rate_t0 = now
+                self._rate_base = paints_now
+            elif (now - self._rate_t0) >= 5.0:
+                paints = paints_now - getattr(self, '_rate_base', 0)
+                self._rate_base = paints_now
+                if (not paused) and paints < 10:
+                    _fep_log('[fep-preview] R80 WARNING low paint rate: %d paints/5s widget=%dx%d ctx=%s'
+                             % (paints, self.width(), self.height(),
+                                self._ctx is not None))
+                self._rate_t0 = now
+        except Exception:
+            pass
+
+    def _ensure_frame_wiring(self, force_log=False):
+        """R80: idempotently (re)attach mpv's update callback.
+
+        The callback only sets a thread-safe flag; repainting is driven by
+        _pump_tick on the GUI thread, so a lost or rebuilt context can never
+        leave the preview silently frozen - re-asserting the callback on every
+        show/init keeps frame arrival detection alive.
+        """
+        try:
+            if self._ctx is None:
+                return
+            if not callable(getattr(self._ctx, 'update_cb', None)):
+                self._ctx.update_cb = self._on_mpv_frame
+                _fep_log('[fep-preview] mpv update_cb re-attached')
+            elif force_log:
+                _fep_log('[fep-preview] mpv update_cb ok')
+        except Exception:
+            pass
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        try:
+            self._ensure_frame_wiring()
+            self._pump_timer.start(500)
+        except Exception:
+            pass
+
+    def hideEvent(self, ev):
+        try:
+            self._pump_timer.stop()
+        except Exception:
+            pass
+        super().hideEvent(ev)
 
     def _gl_preflight(self):
         """Replicate mpv's GL probe (glGetString via getProcAddress) and report
@@ -2507,6 +3533,22 @@ class _EmbeddedMpvGLWidget(_QOpenGLWidgetBase):
             self._sw_ctx = None
             self._sw_mode = False
             try:
+                if self._fx_gl_painter is not None:
+                    self._fx_gl_painter.destroy()
+            except Exception:
+                pass
+            try:
+                if self._fx_image_fbo is not None:
+                    self._fx_image_fbo.release()
+            except Exception:
+                pass
+            self._fx_gl_fn = None
+            self._fx_bind_fn = None
+            self._fx_bind_raw = None
+            self._fx_gl_painter = None
+            self._fx_gl_failed = False
+            self._fx_image_fbo = None
+            try:
                 if getattr(self, '_sw_timer', None) is not None:
                     self._sw_timer.stop()
             except Exception:
@@ -2546,26 +3588,29 @@ class _EmbeddedMpvGLWidget(_QOpenGLWidgetBase):
             if self._ctx is not None:
                 self._backend = 'GL'
                 self._init_done = True
+                self._shutting_down = False
+                self._frame_pending = False
                 _fep_log('[fep-preview] OpenGL render backend active')
+                # R78: PyQt6 raises TypeError for ConnectionType | ConnectionType
+                # (the enum is not a registered QFlag), and that connect was
+                # wrapped in `except: pass` - so the frame->repaint link
+                # silently NEVER existed: mpv decoded every frame (audio kept
+                # playing), the signal fired, but nothing ever called update()
+                # and the picture stayed frozen until some unrelated event
+                # forced a repaint.
+                # R79: wiring now goes through _ensure_frame_wiring(), which is
+                # idempotent and is re-asserted on every show, so a context
+                # rebuild or a lost connect can never freeze the preview again.
                 try:
-                    self._frame_ready.disconnect()
-                except Exception:
-                    pass
-                try:
-                    self._frame_ready.connect(
-                        self.update,
-                        Qt.ConnectionType.QueuedConnection | Qt.ConnectionType.UniqueConnection)
-                except Exception:
-                    pass
-                def _on_mpv_update():
-                    try:
-                        self._frame_ready.emit()
-                    except Exception:
-                        pass
-                try:
-                    self._ctx.update_cb = _on_mpv_update
+                    self._ctx.update_cb = self._on_mpv_frame
                 except Exception as _e:
                     _fep_log('[fep-preview] update_cb hook failed:', _e)
+                self._ensure_frame_wiring(force_log=True)
+                _fep_log('[fep-preview] preview build R79 (frame pump watchdog active)')
+                try:
+                    self._pump_timer.start(500)
+                except Exception:
+                    pass
                 try:
                     _upd = getattr(self._ctx, 'update', None)
                     _has_frame = bool(_upd()) if callable(_upd) else False
@@ -2593,6 +3638,16 @@ class _EmbeddedMpvGLWidget(_QOpenGLWidgetBase):
             self._ctx = None
 
     def paintGL(self):
+        # R80: count real paints (not pump ticks), so the low-paint-rate
+        # warning can actually catch a wedged render path.
+        self._paint_calls = getattr(self, '_paint_calls', 0) + 1
+        _now_t = time.monotonic()
+        _prev_t = getattr(self, '_last_paint_t', 0.0)
+        self._last_paint_t = _now_t
+        if _prev_t > 0.0 and (_now_t - _prev_t) > 0.12:
+            if not self._mpv_is_paused() and (_now_t - getattr(self, '_last_gap_log_t', 0.0)) > 2.0:
+                self._last_gap_log_t = _now_t
+                _fep_log('[fep-preview] paint gap: %dms' % int((_now_t - _prev_t) * 1000))
         if self._sw_mode:
             # Software backend: render to a CPU buffer, blit as QImage.
             try:
@@ -2621,21 +3676,60 @@ class _EmbeddedMpvGLWidget(_QOpenGLWidgetBase):
                 _fep_log('[fep-preview] first render: widget=%dx%d dpr=%s fbo=%s -> w=%d h=%d backend=%s' % (
                     self.width(), self.height(), self.devicePixelRatio(), fbo, w, h, self._backend))
             try:
-                self._ctx.render(flip_y=True, opengl_fbo={'w': w, 'h': h, 'fbo': fbo})
-            except TypeError:
-                try:
-                    self._ctx.render({'w': w, 'h': h, 'fbo': fbo})
-                except Exception:
-                    pass
-            try:
-                if hasattr(self._ctx, 'report_swap'):
-                    self._ctx.report_swap()
+                self._clear_fx_target(w, h)
             except Exception:
                 pass
-        except Exception:
-            pass
+            has_new_frame = False
+            try:
+                _upd = getattr(self._ctx, 'update', None)
+                if callable(_upd):
+                    has_new_frame = bool(_upd())
+            except Exception:
+                pass
+            self._frame_pending = False
+            self._render_mpv_direct(w, h, fbo)
+            if self._fx_gl_state:
+                direct_ok = self._render_fx_direct(w, h, fbo)
+                if direct_ok:
+                    if self._fx_overlay is not None:
+                        self._fx_overlay.set_image(None)
+                elif self._fx_overlay is not None:
+                    rendered = self._render_fx_image(w, h)
+                    if rendered is not None:
+                        img, owner = rendered
+                        self._fx_overlay.set_image(img, owner)
+                    else:
+                        self._fx_overlay.set_image(None)
+            else:
+                if self._fx_overlay is not None:
+                    self._fx_overlay.set_image(None)
+                if self._fx_gl_painter is not None:
+                    try:
+                        self._fx_gl_painter.prune(set())
+                    except Exception:
+                        pass
+        except Exception as _e:
+            # R79: never swallow a render failure silently again - one loud
+            # line is what turns a frozen picture into a diagnosable bug.
+            if not getattr(self, '_render_err_logged', False):
+                self._render_err_logged = True
+                _fep_log('[fep-preview] R79 render() FAILED:', repr(_e))
 
     def shutdown_gl(self):
+        # R80: stop every path that can call back into this widget BEFORE the
+        # render context is freed. mpv's render thread otherwise fires
+        # update_cb into a widget that is being destroyed (access violation).
+        self._shutting_down = True
+        try:
+            if getattr(self, '_pump_timer', None) is not None:
+                self._pump_timer.stop()
+        except Exception:
+            pass
+        try:
+            if self._ctx is not None:
+                self._ctx.update_cb = None
+        except Exception:
+            pass
         try:
             if self._sw_timer is not None:
                 try:
@@ -2646,12 +3740,56 @@ class _EmbeddedMpvGLWidget(_QOpenGLWidgetBase):
             pass
         try:
             if self._ctx is not None:
+                # R80: free() MUST run with this widget's GL context current.
+                # Freeing an mpv render context with no current context can
+                # crash the process during teardown - reproducible right after
+                # removing media and closing the app.
+                _can_free = False
+                _own = None
+                try:
+                    from PyQt6.QtGui import QOpenGLContext as _QGC
+                    self.makeCurrent()
+                    # makeCurrent() is void in Qt6 and can silently fail when
+                    # the surface is not ready; verify the context really is
+                    # current instead of trusting the call.
+                    _own = self.context()
+                    _cur = _QGC.currentContext()
+                    _can_free = bool(_cur is not None and _own is not None
+                                     and _cur is _own and _own.isValid())
+                    if not _can_free and _own is not None and _own.isValid():
+                        # Retry by binding the context directly; mpv's free
+                        # requires the creating context to be current.
+                        try:
+                            _own.makeCurrent(self)
+                            _can_free = _QGC.currentContext() is _own
+                        except Exception:
+                            _can_free = False
+                except Exception as _e:
+                    _fep_log('[fep-preview] shutdown_gl: makeCurrent failed:', repr(_e))
+                    try:
+                        _own = self.context()
+                        if _own is not None and _own.isValid():
+                            _own.makeCurrent(self)
+                            from PyQt6.QtGui import QOpenGLContext as _QGC2
+                            _can_free = _QGC2.currentContext() is _own
+                    except Exception:
+                        _can_free = False
+                if not _can_free:
+                    # Not freeing would make mpv.terminate() abort, which is
+                    # worse than the (rare) risk of a contextless free.
+                    _fep_log('[fep-preview] shutdown_gl: no verified current '
+                             'GL context - freeing render context anyway')
                 try:
                     free = getattr(self._ctx, 'free', None)
                     if callable(free):
                         free()
                 except Exception:
                     pass
+                finally:
+                    try:
+                        self.doneCurrent()
+                    except Exception:
+                        pass
         finally:
             self._ctx = None
             self._sw_ctx = None
@@ -2666,6 +3804,16 @@ class CropOverlayWidget(QWidget):
     """
     cropCommitted = pyqtSignal(object)
     cropCancelled = pyqtSignal()
+    editFinished = pyqtSignal()
+    holeDeleteRequested = pyqtSignal(int)
+
+    _HANDLES = ('nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w')
+    _CURSORS = {
+        'nw': Qt.CursorShape.SizeFDiagCursor, 'se': Qt.CursorShape.SizeFDiagCursor,
+        'ne': Qt.CursorShape.SizeBDiagCursor, 'sw': Qt.CursorShape.SizeBDiagCursor,
+        'n': Qt.CursorShape.SizeVerCursor, 's': Qt.CursorShape.SizeVerCursor,
+        'e': Qt.CursorShape.SizeHorCursor, 'w': Qt.CursorShape.SizeHorCursor,
+    }
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2680,38 +3828,239 @@ class CropOverlayWidget(QWidget):
         self._start = None
         self._current = None
         self._existing = None
+        self._move_mode = False
+        self._base = None
+        self._holes = []
+        self._cutout_mode = False
+        self._resize = None
+        self._moving = False
+        self._hover = None
+        self._sticky = False
+        self._done_btn = QPushButton('Done', self)
+        self._done_btn.setFixedSize(108, 36)
+        self._done_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._done_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._done_btn.setToolTip('Finish editing and keep these changes.')
+        self._done_btn.setStyleSheet(
+            'QPushButton { background: #00ff88; color: #07110b; '
+            'border: 1px solid rgba(255,255,255,0.45); border-radius: 8px; '
+            'font-size: 13px; font-weight: 800; }'
+            'QPushButton:hover { background: #62ffb0; }')
+        self._done_btn.clicked.connect(self.editFinished.emit)
+        self._done_btn.hide()
 
     def set_existing(self, rect):
         self._existing = rect
         self._current = None
         self.update()
 
+    def set_move_mode(self, on):
+        """Edit the existing box (move or resize) instead of drawing a new one."""
+        self._move_mode = bool(on)
+        self._base = None
+        self._resize = None
+        self._moving = False
+        try:
+            self.setCursor(Qt.CursorShape.SizeAllCursor if on
+                           else Qt.CursorShape.CrossCursor)
+        except Exception:
+            pass
+        self.update()
+
+    def set_cutout_mode(self, on):
+        """Draw a new exclusion box; existing cut-outs stay visible."""
+        self._cutout_mode = bool(on)
+        self._move_mode = False
+        self._base = None
+        self._resize = None
+        self._moving = False
+        try:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        except Exception:
+            pass
+        self.update()
+
+    def set_holes(self, rects):
+        self._holes = [QRect(r) for r in (rects or []) if r is not None]
+        self.update()
+
+    def set_sticky(self, on, done_text='Done'):
+        """Keep the editor open after each drag; one Done button finishes it."""
+        self._sticky = bool(on)
+        try:
+            self._done_btn.setText(done_text)
+            self._done_btn.setVisible(self._sticky)
+            if self._sticky:
+                self._place_done()
+                self._done_btn.raise_()
+        except Exception:
+            pass
+        self.update()
+
+    def _place_done(self):
+        try:
+            x = max(10, self.width() - self._done_btn.width() - 14)
+            y = max(10, self.height() - self._done_btn.height() - 14)
+            self._done_btn.move(x, y)
+        except Exception:
+            pass
+
+    def resizeEvent(self, ev):
+        try:
+            super().resizeEvent(ev)
+        except Exception:
+            pass
+        self._place_done()
+
+    def _handle_rects(self, rect):
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+        cx, cy = x + w // 2, y + h // 2
+        pts = {'nw': (x, y), 'n': (cx, y), 'ne': (x + w, y),
+               'e': (x + w, cy), 'se': (x + w, y + h), 's': (cx, y + h),
+               'sw': (x, y + h), 'w': (x, cy)}
+        return {k: QRect(px - 6, py - 6, 12, 12) for k, (px, py) in pts.items()}
+
+    def _handle_at(self, pt, rect):
+        for name, hit in self._handle_rects(rect).items():
+            if hit.adjusted(-4, -4, 4, 4).contains(pt):
+                return name
+        return None
+
+    def _resized(self, base, handle, pt):
+        l, t, r, b = base.left(), base.top(), base.right(), base.bottom()
+        if 'w' in handle:
+            l = min(pt.x(), r - 8)
+        if 'e' in handle:
+            r = max(pt.x(), l + 8)
+        if 'n' in handle:
+            t = min(pt.y(), b - 8)
+        if 's' in handle:
+            b = max(pt.y(), t + 8)
+        l = max(0, l)
+        t = max(0, t)
+        r = min(self.width(), r)
+        b = min(self.height(), b)
+        if r - l < 8:
+            r = min(self.width(), l + 8)
+        if b - t < 8:
+            b = min(self.height(), t + 8)
+        return QRect(l, t, r - l, b - t)
+
     def mousePressEvent(self, ev):
         if ev.button() == Qt.MouseButton.LeftButton:
+            pt = ev.position().toPoint()
+            if self._cutout_mode:
+                self._dragging = True
+                self._start = pt
+                self._base = None
+                self._resize = None
+                self._moving = False
+                self._current = QRect(pt, QSize(1, 1))
+                self.update()
+                return
+            if (self._move_mode and self._existing is not None
+                    and self._existing.width() > 2 and self._existing.height() > 2):
+                handle = self._handle_at(pt, self._existing)
+                if handle:
+                    self._dragging = True
+                    self._start = pt
+                    self._base = QRect(self._existing)
+                    self._resize = handle
+                    self._moving = False
+                    self._current = QRect(self._base)
+                    self.update()
+                    return
+                if self._existing.adjusted(-4, -4, 4, 4).contains(pt):
+                    self._dragging = True
+                    self._start = pt
+                    self._base = QRect(self._existing)
+                    self._resize = None
+                    self._moving = True
+                    self._current = QRect(self._base)
+                    self.update()
+                    return
+                # Presses outside an edited box do nothing: a stray drag on
+                # the empty player must not create a new full-frame area.
+                return
             self._dragging = True
-            self._start = ev.position().toPoint()
+            self._start = pt
+            self._base = None
+            self._resize = None
+            self._moving = False
             self._current = QRect(self._start, QSize(1, 1))
             self.update()
         elif ev.button() == Qt.MouseButton.RightButton:
+            if self._cutout_mode and not self._dragging:
+                # Right-click inside an existing cut-out removes just that
+                # one; a mis-drawn face box no longer means clearing them all.
+                pt = ev.position().toPoint()
+                for idx in range(len(self._holes) - 1, -1, -1):
+                    if self._holes[idx].contains(pt):
+                        self.holeDeleteRequested.emit(idx)
+                        return
             self.cropCancelled.emit()
 
     def mouseMoveEvent(self, ev):
-        if self._dragging and self._start is not None:
-            self._current = QRect(self._start, ev.position().toPoint()).normalized()
-            self.update()
+        pt = ev.position().toPoint()
+        if not self._dragging or self._start is None:
+            handle = None
+            if (self._move_mode and self._existing is not None
+                    and self._existing.width() > 2):
+                handle = self._handle_at(pt, self._existing)
+            if handle != self._hover:
+                self._hover = handle
+                self.setCursor(self._CURSORS.get(handle, Qt.CursorShape.SizeAllCursor
+                                                 if self._move_mode else
+                                                 Qt.CursorShape.CrossCursor))
+            return
+        if self._resize is not None and self._base is not None:
+            self._current = self._resized(self._base, self._resize, pt)
+        elif self._moving and self._base is not None:
+            delta = pt - self._start
+            moved = self._base.translated(delta)
+            w = max(8, min(self.width(), moved.width()))
+            h = max(8, min(self.height(), moved.height()))
+            x = max(0, min(self.width() - w, moved.x()))
+            y = max(0, min(self.height() - h, moved.y()))
+            self._current = QRect(x, y, w, h)
+        else:
+            self._current = QRect(self._start, pt).normalized()
+        self.update()
 
     def mouseReleaseEvent(self, ev):
         if ev.button() == Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
             rect = self._current.normalized() if self._current is not None else None
             self._current = None
+            base = self._base
+            edited = self._resize is not None or self._moving
             self.update()
-            if rect is not None and rect.width() >= 4 and rect.height() >= 4:
+            changed = True
+            if edited and rect is not None and base is not None:
+                if self._resize is not None:
+                    changed = rect != base
+                else:
+                    changed = rect.topLeft() != base.topLeft()
+            self._resize = None
+            self._moving = False
+            if (rect is not None and rect.width() >= 4 and rect.height() >= 4
+                    and changed):
+                # Sticky mode keeps the box on screen after the mouse is
+                # released so the user can adjust it again without reopening
+                # the panel.  Cut-outs remain represented by set_holes().
+                if self._sticky and not self._cutout_mode:
+                    self._existing = QRect(rect)
+                    self.update()
                 self.cropCommitted.emit(rect)
 
     def keyPressEvent(self, ev):
         if ev.key() == Qt.Key.Key_Escape:
+            self._dragging = False
+            self._current = None
             self.cropCancelled.emit()
+        elif (self._sticky and ev.key() in (Qt.Key.Key_Return,
+                                             Qt.Key.Key_Enter)):
+            self.editFinished.emit()
 
     def paintEvent(self, ev):
         p = QPainter(self)
@@ -2723,22 +4072,49 @@ class CropOverlayWidget(QWidget):
                 rect = self._current.normalized()
             elif self._existing is not None:
                 rect = self._existing
-            if rect is not None and rect.width() > 2 and rect.height() > 2:
+            if self._cutout_mode:
+                # Existing cut-outs stay visible while drawing the next one.
+                for hole in self._holes:
+                    p.fillRect(hole, QColor(255, 60, 90, 46))
+                    p.setPen(QPen(QColor(255, 90, 120, 210), 1, Qt.PenStyle.DashLine))
+                    p.drawRect(hole)
+                if rect is not None and self._dragging and rect.width() > 2:
+                    p.fillRect(rect, QColor(255, 60, 90, 60))
+                    p.setPen(QPen(QColor(255, 150, 170), 2))
+                    p.drawRect(rect)
+            elif rect is not None and rect.width() > 2 and rect.height() > 2:
                 p.fillRect(0, 0, full.width(), max(0, rect.top()), dim)
                 p.fillRect(0, rect.bottom(), full.width(), max(0, full.height() - rect.bottom()), dim)
                 p.fillRect(0, rect.top(), max(0, rect.left()), rect.height(), dim)
                 p.fillRect(rect.right(), rect.top(), max(0, full.width() - rect.right()), rect.height(), dim)
-                p.setPen(QPen(QColor(0, 255, 136), 2))
+                if self._move_mode:
+                    p.fillRect(rect, QColor(255, 120, 210, 40))
+                for hole in self._holes:
+                    p.fillRect(hole, QColor(255, 60, 90, 40))
+                    p.setPen(QPen(QColor(255, 90, 120, 200), 1, Qt.PenStyle.DashLine))
+                    p.drawRect(hole)
+                p.setPen(QPen(QColor(0, 255, 136) if not self._move_mode
+                             else QColor(255, 120, 210), 2))
                 p.drawRect(rect)
-                p.setBrush(QColor(0, 255, 136))
-                p.setPen(Qt.PenStyle.NoPen)
-                for cx, cy in ((rect.left(), rect.top()), (rect.right(), rect.top()),
-                               (rect.left(), rect.bottom()), (rect.right(), rect.bottom())):
-                    p.drawEllipse(cx - 5, cy - 5, 10, 10)
+                if self._move_mode:
+                    p.setBrush(QColor(255, 120, 210))
+                    p.setPen(QPen(QColor(30, 30, 30), 1))
+                    for hr in self._handle_rects(rect).values():
+                        p.drawRect(hr.adjusted(3, 3, -3, -3))
             else:
                 p.fillRect(full, dim)
             p.setPen(QColor(255, 255, 255, 200))
-            p.drawText(12, 24, "Drag to draw the crop box   \u2022   right-click / Esc cancels")
+            if self._cutout_mode:
+                hint = ("Drag a box over anything the sparkle must NOT cover   "
+                        "•   right-click a box removes it   "
+                        "•   Done when finished   •   Esc cancels")
+            elif self._move_mode:
+                hint = ("Drag a corner/edge handle to resize   •   drag inside to move   "
+                        "•   Done when finished   •   Esc cancels")
+            else:
+                hint = ("Drag to draw the crop box   •   drag again to adjust   "
+                        "•   Done when finished   •   Esc cancels")
+            p.drawText(12, 24, hint)
         finally:
             p.end()
 
@@ -2749,6 +4125,8 @@ class MPVVideoWidget(QWidget):
     positionChanged = pyqtSignal(int)
     durationChanged = pyqtSignal(int)
     fileLoaded = pyqtSignal()
+    playbackStateChanged = pyqtSignal(bool)
+    seeked = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2760,9 +4138,11 @@ class MPVVideoWidget(QWidget):
         self._position_ms = 0
         self._pending_audio_filter = None
         self._pending_video_filter = None
+        self._applied_video_filter = None
         self._file_loading = False
         self._pending_seek_ms = None
         self._mpv_init_attempted = False
+        self._shutting_down = False
         # Preview mode — 'auto' resolves per OS/session; external stays safe on Hyprland.
         self.preview_mode = 'auto'
         self.embedded_mode = False
@@ -2837,8 +4217,9 @@ class MPVVideoWidget(QWidget):
             pass
         return self
 
-    def show_crop_overlay(self, show, existing_rect=None):
-        """Show/hide the click-drag crop overlay over the video area."""
+    def show_crop_overlay(self, show, existing_rect=None, move_mode=False,
+                          cutout_mode=False, holes=None):
+        """Show/hide the click-drag overlay over the video area."""
         ov = getattr(self, '_crop_overlay', None)
         if show:
             if ov is None:
@@ -2851,12 +4232,20 @@ class MPVVideoWidget(QWidget):
                     ov.setGeometry(self.rect())
                 except Exception:
                     pass
-            if existing_rect is not None:
-                try:
-                    ov.set_existing(existing_rect)
-                except Exception:
-                    pass
+            try:
+                ov.set_cutout_mode(bool(cutout_mode))
+                ov.set_move_mode(bool(move_mode) and not cutout_mode)
+                ov.set_existing(existing_rect)
+                ov.set_holes(holes or [])
+            except Exception:
+                pass
             ov.show()
+            try:
+                # Every crop/glow edit stays open after a drag; Done closes it.
+                ov.set_sticky(True)
+                ov._place_done()
+            except Exception:
+                pass
             ov.raise_()
             try:
                 ov.setFocus()
@@ -2865,21 +4254,100 @@ class MPVVideoWidget(QWidget):
             return ov
         if ov is not None:
             try:
+                ov.set_sticky(False)
+            except Exception:
+                pass
+            try:
                 ov.hide()
             except Exception:
                 pass
         return None
 
     def video_params_size(self):
-        try:
-            if self.mpv is not None:
-                w = self.mpv['video-params/w']
-                h = self.mpv['video-params/h']
+        """Decoded video size (source pixels).
+
+        python-mpv's ``mpv['name']`` maps to the *option* namespace
+        (``options/name``), so ``mpv['video-params/w']`` never exists and
+        this used to return (0, 0) on every build. Crop mapping and the
+        draggable sparkle patch both depend on this. Attribute access is the
+        property API, so read ``video_params`` (a dict with w/h) instead.
+        """
+        if self.mpv is None:
+            return 0, 0
+        for pname in ('video_params', 'video_out_params'):
+            try:
+                params = getattr(self.mpv, pname, None)
+            except Exception:
+                params = None
+            if isinstance(params, dict):
+                try:
+                    w = params.get('w') or params.get('dw')
+                    h = params.get('h') or params.get('dh')
+                    if w and h:
+                        return int(w), int(h)
+                except Exception:
+                    pass
+        for wn, hn in (('width', 'height'), ('dwidth', 'dheight')):
+            try:
+                w = getattr(self.mpv, wn, None)
+                h = getattr(self.mpv, hn, None)
                 if w and h:
                     return int(w), int(h)
+            except Exception:
+                pass
+        return 0, 0
+
+    def video_out_size(self):
+        """Size after crop/rotation filters (the frame the player displays)."""
+        if self.mpv is None:
+            return 0, 0
+        for pname in ('video_out_params', 'video_params'):
+            try:
+                params = getattr(self.mpv, pname, None)
+            except Exception:
+                params = None
+            if isinstance(params, dict):
+                try:
+                    w = params.get('w') or params.get('dw')
+                    h = params.get('h') or params.get('dh')
+                    if w and h:
+                        return int(w), int(h)
+                except Exception:
+                    pass
+        return 0, 0
+
+    def video_display_size(self):
+        """Validated upright frame mpv has loaded, or (0, 0) while loading.
+
+        `video_params` is the coded size and can be landscape for a phone clip
+        whose `rotate` property is 90/270. Do not read `video_out_params` here:
+        it can still be mpv's stale 960x540 placeholder while the next file is
+        loading. The coded dimensions plus rotate are the deterministic frame
+        size, which prevents a landscape FX layer on a portrait EDL reload.
+        """
+        if self.mpv is None:
+            return 0, 0
+        if getattr(self, '_file_loading', False):
+            return 0, 0
+        params = None
+        try:
+            params = getattr(self.mpv, 'video_params', None)
+        except Exception:
+            params = None
+        if not isinstance(params, dict):
+            return 0, 0
+        pw = params.get('w') or params.get('dw')
+        ph = params.get('h') or params.get('dh')
+        if not pw or not ph or int(pw) <= 0 or int(ph) <= 0:
+            return 0, 0
+        w, h = int(pw), int(ph)
+        try:
+            rot = int(params.get('rotate', 0) or 0)
+            if abs(rot) % 180 == 90:
+                w, h = h, w
         except Exception:
             pass
-        return 0, 0
+        return int(w), int(h)
 
     def map_overlay_rect_to_video(self, qrect):
         """Overlay-widget rect -> (x, y, w, h) in source video pixels (letterbox-aware)."""
@@ -2898,6 +4366,73 @@ class MPVVideoWidget(QWidget):
             w = max(2.0, min(float(vw) - x, qrect.width() / scale))
             h = max(2.0, min(float(vh) - y, qrect.height() / scale))
             return (x, y, w, h)
+        except Exception:
+            return None
+
+    def video_upright_size(self):
+        """Upright displayed video size (accounts for phone rotation matrix)."""
+        w, h = self.video_display_size()
+        if w > 0 and h > 0:
+            return w, h
+        return self.video_out_size()
+
+    def map_overlay_rect_to_display(self, qrect):
+        """Overlay-widget rect -> (x, y, w, h) in upright display pixels."""
+        try:
+            ov = getattr(self, '_crop_overlay', None)
+            vw, vh = self.video_upright_size()
+            if vw <= 0 or vh <= 0 or ov is None:
+                return None
+            W = max(1, ov.width())
+            H = max(1, ov.height())
+            scale = min(W / vw, H / vh)
+            dw, dh = vw * scale, vh * scale
+            dx, dy = (W - dw) / 2.0, (H - dh) / 2.0
+            x = max(0.0, min(float(vw - 2), (qrect.left() - dx) / scale))
+            y = max(0.0, min(float(vh - 2), (qrect.top() - dy) / scale))
+            w = max(2.0, min(float(vw) - x, qrect.width() / scale))
+            h = max(2.0, min(float(vh) - y, qrect.height() / scale))
+            return (x, y, w, h)
+        except Exception:
+            return None
+
+    def map_display_rect_to_overlay(self, rect):
+        """(x, y, w, h) in upright display pixels -> QRect in overlay coords."""
+        try:
+            ov = getattr(self, '_crop_overlay', None)
+            vw, vh = self.video_upright_size()
+            if vw <= 0 or vh <= 0 or ov is None:
+                return None
+            W = max(1, ov.width())
+            H = max(1, ov.height())
+            scale = min(W / float(vw), H / float(vh))
+            dw, dh = vw * scale, vh * scale
+            dx, dy = (W - dw) / 2.0, (H - dh) / 2.0
+            x, y, w, h = (float(v) for v in rect)
+            return QRect(int(round(dx + x * scale)),
+                         int(round(dy + y * scale)),
+                         max(2, int(round(w * scale))),
+                         max(2, int(round(h * scale))))
+        except Exception:
+            return None
+
+    def map_video_rect_to_overlay(self, rect):
+        """(x, y, w, h) in source video pixels -> QRect in overlay coords."""
+        try:
+            ov = getattr(self, '_crop_overlay', None)
+            vw, vh = self.video_params_size()
+            if vw <= 0 or vh <= 0 or ov is None:
+                return None
+            W = max(1, ov.width())
+            H = max(1, ov.height())
+            scale = min(W / float(vw), H / float(vh))
+            dw, dh = vw * scale, vh * scale
+            dx, dy = (W - dw) / 2.0, (H - dh) / 2.0
+            x, y, w, h = (float(v) for v in rect)
+            return QRect(int(round(dx + x * scale)),
+                         int(round(dy + y * scale)),
+                         max(2, int(round(w * scale))),
+                         max(2, int(round(h * scale))))
         except Exception:
             return None
 
@@ -2946,36 +4481,44 @@ class MPVVideoWidget(QWidget):
             pass
 
     def _mpv_emit_duration_ms(self, ms):
+        if self._shutting_down:
+            return
         self._duration_ms = ms
         self.durationChanged.emit(ms)
 
     def _mpv_set_paused(self, value):
         self._is_paused = bool(value)
+        try:
+            self.playbackStateChanged.emit(not self._is_paused)
+        except Exception:
+            pass
 
     def _mpv_apply_file_loaded_pending(self):
         """Runs on Qt GUI thread (libmpv callbacks are not thread-safe with Qt)."""
+        if self._shutting_down:
+            self._file_loading = False
+            return
         if not self.mpv:
             self._file_loading = False
             return
         _hw = _safe_mpv_prop(self.mpv, 'hwdec-current')
-        _hw_opt = _safe_mpv_prop(self.mpv, 'hwdec')
+        _hw_opt = _safe_mpv_opt(self.mpv, 'hwdec')
         try:
-            _vw = self.mpv['video-params/w']
-            _vh = self.mpv['video-params/h']
+            _vw, _vh = self.video_params_size()
             _vperr = ''
+            if not _vw or not _vh:
+                _vw, _vh = '?', '?'
+                _vperr = ' video-params unavailable'
         except Exception as _e:
             _vw, _vh = '?', '?'
             _vperr = ' video-params-err=%r' % (_e,)
-            try:
-                QTimer.singleShot(1500, lambda: _fep_log(
-                    '[fep-preview] video-params retry: %sx%s' % (
-                        _safe_mpv_prop(self.mpv, 'video-params/w'),
-                        _safe_mpv_prop(self.mpv, 'video-params/h'))))
-            except Exception:
-                pass
         _fep_log('[fep-preview] file-loaded: hwdec-current=%s hwdec-opt=%s video=%sx%s%s' % (
             _hw, _hw_opt, _vw, _vh, _vperr))
         try:
+            # A new file starts a new filter chain. Forget what we believe was
+            # applied so the next preview update re-asserts it instead of
+            # being skipped as "already applied".
+            self._applied_video_filter = None
             if self._pending_audio_filter is not None:
                 try:
                     self.mpv.lavfi_complex = self._pending_audio_filter
@@ -2983,11 +4526,27 @@ class MPVVideoWidget(QWidget):
                     pass
                 self._pending_audio_filter = None
             if self._pending_video_filter is not None:
-                try:
-                    self.mpv['vf'] = self._pending_video_filter
-                except Exception:
-                    pass
+                _pf = self._pending_video_filter
                 self._pending_video_filter = None
+                if not getattr(self, '_embed_compat', False):
+                    try:
+                        if os.name == 'nt':
+                            self.mpv.hwdec = 'no'
+                        else:
+                            self.mpv.hwdec = 'no' if _pf else 'auto-copy'
+                    except Exception:
+                        pass
+                # A fresh file rebuilds the chain from scratch, so the same
+                # string still has to be applied once.
+                try:
+                    self.mpv.vf = _pf
+                    self._applied_video_filter = _pf
+                except Exception:
+                    try:
+                        self.mpv.vf = ''
+                    except Exception:
+                        pass
+                    _fep_log('[fep-preview] pending vf rejected; cleared')
             if self._pending_seek_ms is not None:
                 try:
                     self.mpv.seek(self._pending_seek_ms / 1000.0, reference='absolute')
@@ -3184,7 +4743,9 @@ class MPVVideoWidget(QWidget):
 
         # --- Path B: libmpv OpenGL render (the Wayland/Hyprland-safe path) ---
         try:
-            _b_hwdec = 'auto-copy'
+            # Use software decode in libmpv preview to prevent D3D11VA/NVDEC auto-copy
+            # surface-stride scanline corruption on Windows after reload/EDL seeks.
+            _b_hwdec = 'no' if os.name == 'nt' else 'auto-copy'
             try:
                 if os.name == 'nt':
                     _s = QSettings("FastEncodePro", "App2026ExactV2")
@@ -3218,9 +4779,18 @@ class MPVVideoWidget(QWidget):
                 audio_fallback_to_null='yes',
                 cache='yes',
                 demuxer_max_bytes='100MiB',
+                framedrop='no',
                 log_handler=_mpv_log_handler,
                 loglevel='warn',
             )
+            try:
+                mpv_obj['opengl-pbo'] = 'no'
+            except Exception:
+                pass
+            try:
+                mpv_obj['vd-lavc-dr'] = 'no'
+            except Exception:
+                pass
         except Exception as e:
             self.embed_error = f"libmpv vo failed: {e}"[:300]
             return False
@@ -3350,7 +4920,7 @@ class MPVVideoWidget(QWidget):
             import mpv
             self.mpv = mpv.MPV(
                 vo='gpu',
-                hwdec='auto-copy',
+                hwdec='no' if os.name == 'nt' else 'auto-copy',
                 keep_open='yes',
                 idle='yes',
                 hr_seek='yes',
@@ -3393,7 +4963,7 @@ class MPVVideoWidget(QWidget):
         except Exception:
             pass
 
-    def load_file(self, file_path, seek_ms=None):
+    def load_file(self, file_path, seek_ms=None, lavfi_complex=None):
         if not self.mpv:
             return False
         if not file_path or not os.path.exists(file_path):
@@ -3401,11 +4971,21 @@ class MPVVideoWidget(QWidget):
         try:
             self._file_loading = True
             try:
-                self.mpv.lavfi_complex = ""
+                self.mpv['aid'] = 'no' if lavfi_complex else 'auto'
+            except Exception:
+                pass
+            try:
+                self.mpv.lavfi_complex = lavfi_complex or ""
+            except Exception:
+                pass
+            try:
+                self.mpv.vf = ""
             except Exception:
                 pass
             self._pending_audio_filter = None
+            self._applied_audio_filter = None
             self._pending_video_filter = None
+            self._applied_video_filter = None
             self._pending_seek_ms = seek_ms
             self.current_file = file_path
             self.mpv.loadfile(file_path)
@@ -3468,6 +5048,10 @@ class MPVVideoWidget(QWidget):
                 self.position_timer.start()
         except Exception:
             pass
+        try:
+            self.playbackStateChanged.emit(not self._is_paused)
+        except Exception:
+            pass
 
     def pause(self):
         if not self.mpv:
@@ -3482,6 +5066,10 @@ class MPVVideoWidget(QWidget):
             self._is_paused = True
         try:
             self.position_timer.stop()
+        except Exception:
+            pass
+        try:
+            self.playbackStateChanged.emit(not self._is_paused)
         except Exception:
             pass
 
@@ -3528,6 +5116,10 @@ class MPVVideoWidget(QWidget):
                 self.mpv.seek(position_ms / 1000.0, reference='absolute',
                               precision='keyframes')
                 self._position_ms = position_ms
+                try:
+                    self.seeked.emit(int(position_ms))
+                except Exception:
+                    pass
                 return
             except TypeError:
                 # Old python-mpv without the precision kwarg: remember it.
@@ -3537,6 +5129,10 @@ class MPVVideoWidget(QWidget):
         try:
             self.mpv.seek(position_ms / 1000.0, reference='absolute')
             self._position_ms = position_ms
+            try:
+                self.seeked.emit(int(position_ms))
+            except Exception:
+                pass
         except Exception:
             pass
         # The position timer only runs while playing, so a paused scrub
@@ -3578,6 +5174,10 @@ class MPVVideoWidget(QWidget):
         return self._duration_ms
 
     def _update_position(self):
+        # R80: a timeout queued before close can fire while Qt is destroying
+        # widgets; emitting into a half-dead tree is an access violation.
+        if self._shutting_down:
+            return
         self.positionChanged.emit(self._position_ms)
         # EOF stickiness: mpv idles on the last frame with pause still False,
         # so without this the UI shows "playing" forever on a dead frame and
@@ -3653,6 +5253,46 @@ class MPVVideoWidget(QWidget):
             pass
         self._notify_preview_empty_state()
 
+    def stop_async(self):
+        """R80: stop playback WITHOUT blocking the GUI thread.
+
+        stop() issues a synchronous libmpv command and waits for the reply.
+        If libmpv happens to be dispatching a Python callback at that moment,
+        that wait can deadlock the GUI thread - the window freezes and the app
+        then dies. Destructive UI actions (removing a pool item) therefore use
+        mpv_command_async, which returns immediately; widget state is cleared
+        here so the UI is correct even if libmpv's reply is still in flight.
+        """
+        try:
+            self._is_paused = True
+            self._position_ms = 0
+        except Exception:
+            pass
+        try:
+            self.position_timer.stop()
+        except Exception:
+            pass
+        try:
+            self.current_file = None
+        except Exception:
+            pass
+        try:
+            _cmd_async = getattr(self.mpv, 'command_async', None) if self.mpv is not None else None
+            if callable(_cmd_async):
+                _cmd_async('stop')
+            elif self.mpv is not None:
+                self.mpv.command('stop')
+        except Exception:
+            pass
+        try:
+            self.playbackStateChanged.emit(False)
+        except Exception:
+            pass
+        try:
+            self._notify_preview_empty_state()
+        except Exception:
+            pass
+
     def set_audio_complex_filter(self, filter_string):
         if not self.mpv:
             _fep_log('[fep-audio] set_audio_complex_filter: no mpv, dropped')
@@ -3661,8 +5301,16 @@ class MPVVideoWidget(QWidget):
         if self._file_loading:
             _fep_log('[fep-audio] set_audio_complex_filter: parked as pending (file loading)')
             return
+        if filter_string == getattr(self, '_applied_audio_filter', None):
+            self._pending_audio_filter = None
+            return
         try:
+            try:
+                self.mpv['aid'] = 'auto'
+            except Exception:
+                pass
             self.mpv.lavfi_complex = filter_string
+            self._applied_audio_filter = filter_string
             self._pending_audio_filter = None
             _fep_log('[fep-audio] lavfi_complex applied OK len=%d head=%r' % (
                 len(filter_string or ''), (filter_string or '')[:120]))
@@ -3671,12 +5319,37 @@ class MPVVideoWidget(QWidget):
 
     def set_video_filter(self, filter_string):
         if not self.mpv:
-            return
+            return False
         self._pending_video_filter = filter_string
         if self._file_loading:
-            return
+            return None
+        # Setting an unchanged graph forces libmpv to rebuild the whole
+        # filter chain, which rewinds the star twinkle to t=0. That is what
+        # made a slider drag look frozen, so skip identical graphs.
+        if filter_string == getattr(self, '_applied_video_filter', None):
+            return True
         try:
-            self.mpv['vf'] = filter_string
+            if not getattr(self, '_embed_compat', False):
+                try:
+                    if os.name == 'nt':
+                        self.mpv.hwdec = 'no'
+                    else:
+                        self.mpv.hwdec = 'no' if filter_string else 'auto-copy'
+                except Exception:
+                    pass
+            # Property, not option: ``mpv['vf']`` writes options/vf, which
+            # libmpv takes as the next file's default and does not reliably
+            # apply to the chain that is already running. ``mpv.vf`` is the
+            # live property and re-renders the current (even paused) frame.
+            try:
+                self.mpv.vf = filter_string
+            except Exception:
+                # Do NOT fall back to options/vf: that silently accepts an
+                # invalid graph and leaves the old frame on screen. The
+                # caller sees False and installs the simple fallback chain.
+                _fep_log('[fep-preview] vf rejected by libmpv')
+                return False
+            self._applied_video_filter = filter_string
             self._pending_video_filter = None
             _fep_log('[fep-preview] vf ->', filter_string[:160])
             try:
@@ -3685,11 +5358,98 @@ class MPVVideoWidget(QWidget):
                     _gw.update()
             except Exception:
                 pass
+            # A paused libmpv can keep compositing the frame it already had
+            # after a vf change, so a slider move would change the graph and
+            # show nothing. Seek to the same spot to force one real render.
+            try:
+                # Read mpv itself: the cached flag can be stale after the
+                # render context reinitialises.
+                _paused_now = getattr(self.mpv, 'pause', None)
+                if _paused_now is None:
+                    _paused_now = getattr(self, '_is_paused', False)
+                if _paused_now:
+                    # Prefer mpv's own position: the cached ms value can lag
+                    # right after a load and seeking to a stale 0 would jump
+                    # the user to the start of the clip.
+                    try:
+                        _pos = float(getattr(self.mpv, 'time_pos'))
+                    except Exception:
+                        _pos = max(0.0, float(getattr(self, '_position_ms', 0) or 0) / 1000.0)
+                    self.mpv.command('seek', _pos, 'absolute')
+            except Exception:
+                pass
+            return True
         except Exception:
-            pass
+            return False
 
     def shutdown(self):
-        self.position_timer.stop()
+        """Tear the preview down without racing libmpv (R80).
+
+        mpv_terminate_destroy() while the demuxer/render threads are still
+        working can access-violate inside libmpv - observed as a hard segfault
+        when closing the app right after playing a timeline. Quiesce playback
+        first, give libmpv a moment to unwind, THEN free the render context and
+        terminate.
+        """
+        self._shutting_down = True
+        try:
+            self.position_timer.stop()
+        except Exception:
+            pass
+        try:
+            self._is_paused = True
+        except Exception:
+            pass
+        try:
+            if self.mpv is not None:
+                # Closing the app: a blocking stop is correct here. It makes
+                # libmpv reach a quiescent state before the render context is
+                # freed, so mpv_render_context_free() has no render thread or
+                # VO work left to tear down underneath it.
+                try:
+                    self.mpv.pause = True
+                except Exception:
+                    pass
+                # Drop timeline audio state before the VO goes away: a live
+                # lavfi-complex graph + external audio files otherwise get
+                # torn down while mpv is already destroying the VO.
+                try:
+                    self.set_audio_complex_filter("")
+                except Exception:
+                    pass
+                try:
+                    self.mpv['audio-files'] = ''
+                except Exception:
+                    pass
+                try:
+                    self.mpv.command('stop')
+                except Exception:
+                    try:
+                        self.mpv.command_async('stop')
+                    except Exception:
+                        pass
+                # Wait for the core to go idle instead of sleeping a fixed
+                # time: freeing the render context while libmpv is still
+                # unwinding is what crashed intermittently.
+                try:
+                    _deadline = time.time() + 1.0
+                    while time.time() < _deadline:
+                        try:
+                            # idle-active = the file is fully unloaded and the
+                            # video output is shut down (core-idle alone can be
+                            # true while a paused file still owns the VO).
+                            if self.mpv.idle_active:
+                                break
+                        except Exception:
+                            break
+                        # Poll only: pumping Qt events here can re-enter
+                        # paint/timer code while the VO is shutting down.
+                        time.sleep(0.02)
+                    time.sleep(0.05)
+                except Exception:
+                    pass
+        except Exception:
+            pass
         try:
             if getattr(self, '_gl_widget', None) is not None:
                 try:
@@ -3700,7 +5460,22 @@ class MPVVideoWidget(QWidget):
             pass
         if self.mpv:
             try:
+                # Drop observers first so a late mpv event cannot queue work
+                # into widgets that are already being destroyed.
+                _obs = getattr(self.mpv, '_property_observers', None)
+                if isinstance(_obs, dict):
+                    _obs.clear()
+                _cbs = getattr(self.mpv, '_event_callbacks', None)
+                if isinstance(_cbs, dict):
+                    _cbs.clear()
+            except Exception:
+                pass
+            try:
                 self.mpv.terminate()
+            except Exception:
+                pass
+            try:
+                self.mpv = None
             except Exception:
                 pass
 
@@ -3719,6 +5494,8 @@ class TimelineClip:
         self.sync_offset = sync_offset if sync_offset is not None else 0
         self.crop = None          # (x, y, w, h) in source pixels, or None
         self.rotation = 0.0       # degrees clockwise
+        self.layout_rect = None   # (nx, ny, nw, nh) normalized 0..1 for side-by-side/PiP, or None
+        self.is_intro = False     # generated title card inserted at 00:00
 
         self.waveform_pixmap = None
         self.transition_type = None
@@ -3762,7 +5539,9 @@ class TimelineClip:
             "normalization": self.normalization,
             "sync_offset": self.sync_offset,
             "crop": [float(v) for v in self.crop] if self.crop else None,
-            "rotation": float(self.rotation or 0.0)
+            "rotation": float(self.rotation or 0.0),
+            "layout_rect": [float(v) for v in self.layout_rect] if getattr(self, 'layout_rect', None) else None,
+            "is_intro": bool(getattr(self, "is_intro", False))
         }
 
     @staticmethod
@@ -3787,6 +5566,15 @@ class TimelineClip:
             clip.rotation = float(data.get("rotation", 0) or 0)
         except Exception:
             clip.rotation = 0.0
+        try:
+            _lr = data.get("layout_rect")
+            clip.layout_rect = tuple(float(v) for v in _lr[:4]) if _lr and len(_lr) >= 4 else None
+        except Exception:
+            clip.layout_rect = None
+        try:
+            clip.is_intro = bool(data.get("is_intro", False))
+        except Exception:
+            clip.is_intro = False
         return clip
 
 class TextClip:
@@ -3802,14 +5590,965 @@ class TextClip:
     def get_end_time(self):
         return self.start_time + self.duration
 
+class _AudioEnvelopeWorker(QThread):
+    """Fast background audio peak envelope extractor (20 Hz buckets, 0..100) for live mixer meters."""
+    envelope_ready = pyqtSignal(str, int, list)
+
+    def __init__(self, file_path, stream_idx=0, parent=None):
+        super().__init__(parent)
+        self.file_path = file_path
+        self.stream_idx = int(stream_idx or 0)
+
+    def run(self):
+        try:
+            import math
+            import struct
+            cmd = [
+                'ffmpeg', '-v', 'error', '-i', self.file_path,
+                '-map', f'0:a:{self.stream_idx}',
+                '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'
+            ]
+            res = subprocess.run(
+                cmd, capture_output=True, timeout=25,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+            )
+            data = res.stdout or b''
+            if len(data) < 800:
+                self.envelope_ready.emit(self.file_path, self.stream_idx, [])
+                return
+            step = 400  # 400 samples @ 8000 Hz = 50 ms per bucket (20 Hz)
+            n_samples = len(data) // 2
+            samples = struct.unpack(f'<{n_samples}h', data[:n_samples * 2])
+            peaks = []
+            for i in range(0, n_samples, step):
+                chunk = samples[i:i + step]
+                if not chunk:
+                    break
+                pk = max(abs(min(chunk)), abs(max(chunk)))
+                if pk <= 0:
+                    peaks.append(0)
+                else:
+                    db = 20.0 * math.log10(pk / 32768.0)
+                    pct = int(max(0.0, min(100.0, (db + 54.0) / 54.0 * 100.0)))
+                    peaks.append(pct)
+            self.envelope_ready.emit(self.file_path, self.stream_idx, peaks)
+        except Exception:
+            try:
+                self.envelope_ready.emit(self.file_path, self.stream_idx, [])
+            except Exception:
+                pass
+
+
 class AudioClip:
-    def __init__(self, file_path, start_time, duration):
+    def __init__(self, file_path, start_time, duration, kind="VO", track=0,
+                 volume=0.0, normalization=False, muted=False, in_point=0.0):
         self.file_path = file_path
         self.start_time = start_time
         self.duration = duration
-        
+        try:
+            self.in_point = max(0.0, float(in_point or 0.0))
+        except Exception:
+            self.in_point = 0.0
+        # VO = recorded voiceover, MUSIC = song from the music library.
+        # The timeline lane shows this word, so a music bed is not labelled
+        # "VO" just because it shares the audio clip type.
+        self.kind = kind or "VO"
+        try:
+            self.track = max(0, int(track or 0))
+        except Exception:
+            self.track = 0
+        try:
+            self.volume = float(volume if volume is not None else 0.0)
+        except Exception:
+            self.volume = 0.0
+        self.normalization = bool(normalization)
+        self.muted = bool(muted)
+
+    def to_dict(self):
+        return {"path": self.file_path, "start": self.start_time,
+                "duration": self.duration, "kind": self.kind,
+                "track": int(getattr(self, "track", 0) or 0),
+                "volume": float(getattr(self, "volume", 0.0) or 0.0),
+                "normalization": bool(getattr(self, "normalization", False)),
+                "muted": bool(getattr(self, "muted", False)),
+                "in_point": float(getattr(self, "in_point", 0.0) or 0.0)}
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(data.get("path", ""),
+                   float(data.get("start", 0.0) or 0.0),
+                   float(data.get("duration", 0.0) or 0.0),
+                   kind=data.get("kind", "VO"),
+                   track=int(data.get("track", 0) or 0),
+                   volume=float(data.get("volume", 0.0) or 0.0),
+                   normalization=bool(data.get("normalization", False)),
+                   muted=bool(data.get("muted", False)),
+                   in_point=float(data.get("in_point", 0.0) or 0.0))
+
     def get_end_time(self):
         return self.start_time + self.duration
+
+
+AUDIO_LIBRARY_EXTENSIONS = {
+    '.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg', '.opus',
+    '.wma', '.aiff', '.aif', '.alac', '.mka',
+}
+MUSIC_LIBRARY_LIMIT = 5000
+
+
+def default_music_folder():
+    """Best available music folder without assuming one exists."""
+    try:
+        loc = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.MusicLocation)
+        if loc and Path(loc).is_dir():
+            return loc
+    except Exception:
+        pass
+    fallback = Path.home() / "Music"
+    return str(fallback) if fallback.is_dir() else ""
+
+
+def music_library_scan(folder, limit=MUSIC_LIBRARY_LIMIT):
+    """Return audio files under *folder*, sorted by filename.
+
+    Deliberately never raises: a disconnected music drive or an unreadable
+    subfolder must leave the library empty/honest, not crash the app.
+    """
+    try:
+        root = Path(folder).expanduser()
+        if not root.is_dir():
+            return []
+        found = []
+        for path in root.rglob('*'):
+            if len(found) >= limit:
+                break
+            try:
+                if path.is_file() and path.suffix.lower() in AUDIO_LIBRARY_EXTENSIONS:
+                    found.append(str(path))
+            except OSError:
+                continue
+        found.sort(key=lambda p: (Path(p).name.lower(), p.lower()))
+        return found
+    except (OSError, ValueError):
+        return []
+
+
+def probe_audio_duration(path):
+    """Length in seconds for an audio file; 0.0 when it cannot be read."""
+    try:
+        result = subprocess.run(
+            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+             '-of', 'default=noprint_wrappers=1:nokey=1', str(path)],
+            capture_output=True, text=True, timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        return max(0.0, float((result.stdout or '').strip()))
+    except Exception:
+        return 0.0
+
+
+# ============================================================================
+# MUSIC LIBRARY - Open Lo-Fi (CC0) and the user's own files.
+# The old R98-era build streamed single tracks out of Open Lo-Fi's remote ZIP
+# by HTTP range.  That library is still live, so the dialog keeps it, but it
+# also browses local folders offline and puts songs on the AUDIO lane instead
+# of the old build's video-clip path.  Only tracks explicitly kept are written
+# to Music/FastEncodePro; previews go to a temp folder that is cleaned up.
+# ============================================================================
+_MUSIC_CATALOG_URL = "https://raw.githubusercontent.com/btahir/open-lofi/main/catalog.json"
+_MUSIC_ZIP_URL = "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+
+
+class _RemoteZipReader:
+    """Read one file at a time from the remote openlofi.zip via HTTP ranges."""
+
+    def __init__(self):
+        self.files = {}
+        self._url = ""
+        self._open()
+
+    @staticmethod
+    def _headers(extra=None):
+        headers = {"User-Agent": "FastEncodePro/2.0 (music-library)"}
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _get(self, url, start, end):
+        request = urllib.request.Request(
+            url, headers=self._headers({"Range": f"bytes={start}-{end}"}))
+        with urllib.request.urlopen(request, timeout=30) as response:
+            if response.status != 206:
+                raise RuntimeError("music server refused a range request")
+            content_range = response.headers.get("Content-Range", "")
+            total = int(content_range.split("/")[-1]) if "/" in content_range else 0
+            return response.read(), total
+
+    def _resolve(self):
+        # github.com -> signed release-assets URL. Signed URLs expire, so this
+        # is resolved fresh for every download and retried once on 400/403.
+        request = urllib.request.Request(
+            _MUSIC_ZIP_URL,
+            headers=self._headers({"Range": "bytes=0-0"}))
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.url
+
+    def _open(self):
+        import struct
+        self._url = self._resolve()
+        _, total = self._get(self._url, 0, 0)
+        if not total:
+            raise RuntimeError("could not reach the music library")
+        tail_size = min(512 * 1024, total)
+        tail, _ = self._get(self._url, total - tail_size, total - 1)
+        eocd_pos = tail.rfind(b"PK\x05\x06")
+        if eocd_pos < 0:
+            raise RuntimeError("could not read the music library index")
+        eocd = tail[eocd_pos:eocd_pos + 22]
+        parts = struct.unpack("<HHHHIIH", eocd[4:22])
+        count, cd_offset = parts[3], parts[5]
+        cd_start = cd_offset - (total - tail_size)
+        if cd_start < 0:
+            raise RuntimeError("music library index unreadable")
+        pos = cd_start
+        files = {}
+        for _ in range(count):
+            if tail[pos:pos + 4] != b"PK\x01\x02":
+                raise RuntimeError("music library index is corrupt")
+            method = struct.unpack("<H", tail[pos + 10:pos + 12])[0]
+            comp_size = struct.unpack("<I", tail[pos + 24:pos + 28])[0]
+            fn_len, extra_len, cmt_len = struct.unpack("<HHH", tail[pos + 28:pos + 34])
+            local_off = struct.unpack("<I", tail[pos + 42:pos + 46])[0]
+            name = tail[pos + 46:pos + 46 + fn_len].decode("utf-8", "replace")
+            files[name] = (method, comp_size, local_off)
+            pos += 46 + fn_len + extra_len + cmt_len
+        self.files = files
+
+    def fetch(self, filename, dest_path, progress_cb=None):
+        """Download one track. Re-resolve the signed URL once if it expired."""
+        try:
+            return self._fetch_once(filename, dest_path, progress_cb)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (400, 403):
+                raise
+            self._open()
+            return self._fetch_once(filename, dest_path, progress_cb)
+
+    def _fetch_once(self, filename, dest_path, progress_cb):
+        import struct
+        import zlib
+        if filename not in self.files:
+            raise RuntimeError("that track is not in the library")
+        method, comp_size, local_off = self.files[filename]
+        header, _ = self._get(self._url, local_off, local_off + 99)
+        if header[:4] != b"PK\x03\x04":
+            raise RuntimeError("bad track data from server")
+        name_len, extra_len = struct.unpack("<HH", header[26:30])
+        data_start = local_off + 30 + name_len + extra_len
+        chunks = []
+        got = 0
+        while got < comp_size:
+            end = min(data_start + got + 1024 * 1024 - 1,
+                      data_start + comp_size - 1)
+            chunk, _ = self._get(self._url, data_start + got, end)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            got += len(chunk)
+            if progress_cb:
+                progress_cb(got, comp_size)
+        data = b"".join(chunks)
+        if len(data) != comp_size:
+            raise RuntimeError("track download was cut short")
+        raw = zlib.decompress(data, -15) if method == 8 else data
+        Path(dest_path).parent.mkdir(parents=True, exist_ok=True)
+        with open(dest_path, "wb") as handle:
+            handle.write(raw)
+        return str(dest_path)
+
+
+def _music_sanitize_filename(title):
+    safe = "".join(c if (c.isalnum() or c in " -_") else "_"
+                   for c in str(title)).strip()
+    return (safe or "track")[:80] + ".mp3"
+
+
+def _load_openlofi_catalog():
+    """Fetch the catalog and the remote ZIP index, returning (tracks, reader)."""
+    request = urllib.request.Request(
+        _MUSIC_CATALOG_URL,
+        headers={"User-Agent": "FastEncodePro/2.0 (music-library)"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        catalog = json.loads(response.read().decode("utf-8"))
+    reader = _RemoteZipReader()
+    labels = {c.get("slug"): c.get("label") for c in catalog.get("categories", [])}
+    tracks = []
+    for entry in catalog.get("tracks", []):
+        filename = entry.get("filename", "")
+        if filename not in reader.files:
+            continue
+        tracks.append({
+            "title": entry.get("title", "Untitled"),
+            "category": entry.get("category", ""),
+            "categoryLabel": labels.get(entry.get("category"), ""),
+            "filename": filename,
+        })
+    tracks.sort(key=lambda t: (t["title"].lower(), t["filename"].lower()))
+    return tracks, reader
+
+
+class MusicLibraryDialog(QDialog):
+    """Royalty-free CC0 music plus the user's local music, in one dialog."""
+
+    _work_sig = pyqtSignal(object)
+
+    def __init__(self, engine, parent=None, auto_connect=True, folder=None):
+        super().__init__(parent)
+        self.engine = engine
+        self.setWindowTitle("Music Library — royalty-free (CC0)")
+        self.setMinimumSize(820, 640)
+        self.tracks = []
+        self.reader = None
+        self._preview_player = None
+        self._preview_key = None
+        self._busy = False
+
+        try:
+            base = Path(QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.MusicLocation))
+        except Exception:
+            base = Path.home() / "Music"
+        self.music_dir = base / "FastEncodePro"
+        try:
+            self.music_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            self.music_dir = Path(tempfile.mkdtemp(prefix="fep-music-kept-"))
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="fep-music-"))
+        self.settings = QSettings("FastEncodePro", "App2026ExactV2")
+        saved = folder or self.settings.value("music_library_folder", "", type=str)
+        if saved and Path(saved).is_dir():
+            self.folder = saved
+        else:
+            self.folder = default_music_folder()
+        self._extra_files = []
+        self._all_files = []
+
+        self._build_ui()
+        self._refresh_local()
+        self._work_sig.connect(self._on_work)
+        if auto_connect:
+            QTimer.singleShot(300, self._connect_library)
+
+    # ------------------------------------------------------------------ UI --
+    def _build_ui(self):
+        self.setStyleSheet("""
+            QDialog { background: #0f0f14; color: white; }
+            QLabel { color: rgba(255,255,255,0.8); font-size: 12px; }
+            QLineEdit, QComboBox { background: #15151a; color: white;
+                border: 1px solid rgba(255,255,255,0.10); border-radius: 8px;
+                padding: 8px 10px; font-size: 12px; }
+            QListWidget { background: #0a0a0e; color: white;
+                border: 1px solid rgba(255,255,255,0.08); border-radius: 12px;
+                padding: 6px; font-size: 12px; }
+            QListWidget::item { padding: 8px 10px; border-radius: 7px; }
+            QListWidget::item:selected { background: #7df9ff; color: #050507; }
+            QTabWidget::pane { border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 12px; background: #0c0c11; }
+            QTabBar::tab { background: #15151a; color: rgba(255,255,255,0.6);
+                padding: 9px 18px; border-top-left-radius: 9px;
+                border-top-right-radius: 9px; margin-right: 4px; font-weight: 700; }
+            QTabBar::tab:selected { background: #7df9ff; color: #050507; }
+            QPushButton { background: rgba(255,255,255,0.07); color: white;
+                border: 1px solid rgba(255,255,255,0.10); border-radius: 9px;
+                padding: 8px 14px; font-size: 12px; font-weight: 600; }
+            QPushButton:hover { background: rgba(255,255,255,0.13); }
+            QPushButton:disabled { color: rgba(255,255,255,0.25); }
+            QProgressBar { background: #15151a; border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 6px; text-align: center; color: white; }
+            QProgressBar::chunk { background: #00ff88; border-radius: 5px; }
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+
+        title = QLabel("🎵  MUSIC LIBRARY")
+        title.setStyleSheet("color: white; font-size: 18px; font-weight: 800; letter-spacing: 1px;")
+        layout.addWidget(title)
+        subtitle = QLabel(
+            "Free CC0 tracks from Open Lo-Fi — no account, payment, or attribution — "
+            "plus songs already on your PC. Add them to the music lane at the playhead.")
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet("color: rgba(255,255,255,0.5); font-size: 11px;")
+        layout.addWidget(subtitle)
+
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("music_tabs")
+        self.tabs.addTab(self._build_online_page(), "Free Music (CC0)")
+        self.tabs.addTab(self._build_local_page(), "My Files")
+        self.tabs.currentChanged.connect(self._update_add_button)
+        layout.addWidget(self.tabs, 1)
+        self.trim_to_video_check = QCheckBox(
+            "Trim songs to fit the video length")
+        try:
+            self.trim_to_video_check.setChecked(
+                self.settings.value("music_trim_to_video", False, type=bool))
+        except Exception:
+            self.trim_to_video_check.setChecked(False)
+        self.trim_to_video_check.setToolTip(
+            "On: a song longer than the remaining video is shortened to fit.\n"
+            "Off: the full song is placed and may extend past the video.")
+        self.trim_to_video_check.setStyleSheet(
+            "QCheckBox { color: rgba(255,255,255,0.72); font-size: 11px; }")
+        self.trim_to_video_check.stateChanged.connect(
+            lambda _state: self.settings.setValue(
+                "music_trim_to_video", self.trim_to_video_check.isChecked()))
+        layout.addWidget(self.trim_to_video_check)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.footer_status = QLabel("")
+        self.footer_status.setStyleSheet("color: rgba(255,255,255,0.5); font-size: 11px;")
+        bottom.addWidget(self.footer_status, 1)
+        self.add_btn = QPushButton("➕  Add to Timeline at Playhead")
+        self.add_btn.setObjectName("music_add_button")
+        self.add_btn.setMinimumHeight(42)
+        self.add_btn.setStyleSheet(
+            "QPushButton { background: #00ff88; color: #050507; border: none; "
+            "border-radius: 9px; padding: 9px 16px; font-size: 12px; font-weight: 800; }"
+            "QPushButton:hover { background: #7df9ff; }"
+            "QPushButton:disabled { background: rgba(255,255,255,0.08); color: rgba(255,255,255,0.25); }")
+        self.add_btn.clicked.connect(self._add_current)
+        bottom.addWidget(self.add_btn)
+        close_btn = QPushButton("Close")
+        close_btn.setMinimumHeight(42)
+        close_btn.clicked.connect(self.accept)
+        bottom.addWidget(close_btn)
+        layout.addLayout(bottom)
+        self._update_add_button()
+
+    def _build_online_page(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        filters = QHBoxLayout()
+        filters.setSpacing(8)
+        self.category_combo = QComboBox()
+        self.category_combo.setObjectName("music_category_combo")
+        self.category_combo.addItem("All categories", "")
+        self.category_combo.currentIndexChanged.connect(self._apply_online_filter)
+        filters.addWidget(self.category_combo, 1)
+        self.online_search = QLineEdit()
+        self.online_search.setObjectName("music_online_search")
+        self.online_search.setPlaceholderText("Search free tracks…")
+        self.online_search.setClearButtonEnabled(True)
+        self.online_search.textChanged.connect(self._apply_online_filter)
+        filters.addWidget(self.online_search, 2)
+        self.online_count = QLabel("")
+        self.online_count.setStyleSheet("color: rgba(255,255,255,0.45); font-size: 11px;")
+        filters.addWidget(self.online_count)
+        lay.addLayout(filters)
+
+        self.online_status = QLabel("Connecting to the music library…")
+        self.online_status.setStyleSheet("color: rgba(255,255,255,0.6); font-size: 11px;")
+        self.online_status.setWordWrap(True)
+        lay.addWidget(self.online_status)
+        self.progress = QProgressBar()
+        self.progress.setVisible(False)
+        self.progress.setMinimumHeight(18)
+        lay.addWidget(self.progress)
+
+        self.online_list = QListWidget()
+        self.online_list.setObjectName("music_online_list")
+        self.online_list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self.online_list.itemDoubleClicked.connect(lambda _item: self._toggle_preview())
+        self.online_list.itemSelectionChanged.connect(self._update_add_button)
+        lay.addWidget(self.online_list, 1)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.preview_btn = QPushButton("▶  Preview")
+        self.preview_btn.setObjectName("music_preview_button")
+        self.preview_btn.clicked.connect(self._toggle_preview)
+        buttons.addWidget(self.preview_btn)
+        self.keep_btn = QPushButton("⬇  Keep in Media Pool")
+        self.keep_btn.setObjectName("music_keep_button")
+        self.keep_btn.clicked.connect(self._keep_selected)
+        buttons.addWidget(self.keep_btn)
+        self.retry_btn = QPushButton("↻  Retry")
+        self.retry_btn.setObjectName("music_retry_button")
+        self.retry_btn.clicked.connect(self._connect_library)
+        self.retry_btn.setVisible(False)
+        buttons.addWidget(self.retry_btn)
+        buttons.addStretch()
+        lay.addLayout(buttons)
+        return page
+
+    def _build_local_page(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        folder_row = QHBoxLayout()
+        folder_row.setSpacing(8)
+        self.folder_edit = QLineEdit(self.folder)
+        self.folder_edit.setReadOnly(True)
+        self.folder_edit.setObjectName("music_folder_edit")
+        self.folder_edit.setToolTip("Folder being browsed")
+        folder_row.addWidget(self.folder_edit, 1)
+        choose_btn = QPushButton("📂  Choose Folder")
+        choose_btn.setObjectName("music_choose_folder_btn")
+        choose_btn.clicked.connect(self._choose_folder)
+        folder_row.addWidget(choose_btn)
+        refresh_btn = QPushButton("↻")
+        refresh_btn.setToolTip("Rescan this folder")
+        refresh_btn.setFixedWidth(42)
+        refresh_btn.clicked.connect(self._refresh_local)
+        folder_row.addWidget(refresh_btn)
+        lay.addLayout(folder_row)
+
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
+        self.local_search = QLineEdit()
+        self.local_search.setObjectName("music_search_edit")
+        self.local_search.setPlaceholderText("Search your songs by name or folder…")
+        self.local_search.setClearButtonEnabled(True)
+        self.local_search.textChanged.connect(self._apply_local_filter)
+        search_row.addWidget(self.local_search, 1)
+        self.local_count = QLabel("")
+        self.local_count.setStyleSheet("color: rgba(255,255,255,0.45); font-size: 11px;")
+        search_row.addWidget(self.local_count)
+        lay.addLayout(search_row)
+
+        self.local_list = QListWidget()
+        self.local_list.setObjectName("music_file_list")
+        self.local_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.local_list.itemDoubleClicked.connect(lambda _item: self._add_local())
+        self.local_list.itemSelectionChanged.connect(self._update_add_button)
+        lay.addWidget(self.local_list, 1)
+
+        self.local_status = QLabel("")
+        self.local_status.setWordWrap(True)
+        self.local_status.setStyleSheet("color: rgba(255,255,255,0.45); font-size: 11px;")
+        lay.addWidget(self.local_status)
+
+        buttons = QHBoxLayout()
+        import_btn = QPushButton("＋  Import Files…")
+        import_btn.setObjectName("music_import_files_btn")
+        import_btn.setToolTip("Add audio files from another folder to this list")
+        import_btn.clicked.connect(self._import_files)
+        buttons.addWidget(import_btn)
+        buttons.addStretch()
+        lay.addLayout(buttons)
+        return page
+
+    # ---------------------------------------------------------- connecting --
+    def _connect_library(self):
+        if self._busy:
+            return
+        self._set_busy(True, "Connecting to the music library…")
+        self.retry_btn.setVisible(False)
+        threading.Thread(target=self._connect_thread, daemon=True).start()
+
+    def _connect_thread(self):
+        try:
+            tracks, reader = _load_openlofi_catalog()
+            self._work_sig.emit({"kind": "ready", "ok": True,
+                                 "tracks": tracks, "reader": reader})
+        except Exception as exc:
+            traceback.print_exc()
+            self._work_sig.emit({"kind": "ready", "ok": False,
+                                 "msg": str(exc)[:200]})
+
+    def _on_work(self, payload):
+        kind = payload.get("kind")
+        if kind == "progress":
+            self.progress.setValue(payload.get("pct", 0))
+            return
+        if kind == "ready":
+            self._set_busy(False)
+            if not payload.get("ok"):
+                self.online_status.setText(
+                    "Couldn't reach the free music catalog. My Files still works offline.")
+                self.retry_btn.setVisible(True)
+                self.footer_status.setText("Free catalog offline — local music is available.")
+                return
+            self.tracks = payload.get("tracks", [])
+            self.reader = payload.get("reader")
+            self.retry_btn.setVisible(False)
+            self._populate_categories()
+            self._apply_online_filter()
+            self.online_status.setText(
+                f"{len(self.tracks)} royalty-free tracks • CC0 — no attribution needed. "
+                "Only tracks you keep are saved to your PC.")
+            self.footer_status.setText("Ready.")
+            return
+        if kind == "preview":
+            self._set_busy(False)
+            if not payload.get("ok"):
+                QMessageBox.warning(self, "Preview failed", payload.get("msg", "unknown error"))
+                self.online_status.setText("Preview failed.")
+                return
+            self._play_file(payload["track"], payload["path"])
+            return
+        if kind == "keep":
+            self._set_busy(False)
+            if not payload.get("ok"):
+                QMessageBox.warning(self, "Couldn't save", payload.get("msg", "unknown error"))
+                self.online_status.setText("Couldn't save that track.")
+                return
+            track, path = payload["track"], payload["path"]
+            self._add_to_media_pool(path)
+            self.online_status.setText("Kept: " + track["title"])
+            self.footer_status.setText("Saved “" + track["title"] + "” to your media pool.")
+            return
+        if kind == "timeline":
+            self._set_busy(False)
+            if not payload.get("ok"):
+                QMessageBox.warning(self, "Timeline", payload.get("msg", "unknown error"))
+                return
+            track, path = payload["track"], payload["path"]
+            self._place_on_timeline(track, path)
+
+    def _populate_categories(self):
+        current = self.category_combo.currentData()
+        self.category_combo.blockSignals(True)
+        try:
+            self.category_combo.clear()
+            self.category_combo.addItem("All categories", "")
+            seen = set()
+            for track in self.tracks:
+                label = track.get("categoryLabel") or track.get("category") or ""
+                if label and label not in seen:
+                    seen.add(label)
+                    self.category_combo.addItem(label, track.get("category", ""))
+            idx = self.category_combo.findData(current)
+            self.category_combo.setCurrentIndex(max(0, idx))
+        finally:
+            self.category_combo.blockSignals(False)
+
+    # --------------------------------------------------------------- online --
+    def _apply_online_filter(self):
+        query = self.online_search.text().strip().lower()
+        category = self.category_combo.currentData() or ""
+        self.online_list.clear()
+        shown = 0
+        for track in self.tracks:
+            if category and track.get("category") != category:
+                continue
+            haystack = (track.get("title", "") + " " + track.get("categoryLabel", "")).lower()
+            if query and query not in haystack:
+                continue
+            item = QListWidgetItem("🎵  " + track["title"] + "    —  "
+                                   + track.get("categoryLabel", ""))
+            item.setData(Qt.ItemDataRole.UserRole, track)
+            self.online_list.addItem(item)
+            shown += 1
+        self.online_count.setText(f"{shown} of {len(self.tracks)}")
+        self._update_add_button()
+
+    def _selected_track(self):
+        items = self.online_list.selectedItems()
+        if not items:
+            QMessageBox.information(self, "Music Library", "Pick a track from the list first.")
+            return None
+        return items[0].data(Qt.ItemDataRole.UserRole)
+
+    def _need_reader(self):
+        if not self.reader:
+            QMessageBox.information(
+                self, "Music Library",
+                "Still connecting — give it a moment, then try again. "
+                "My Files works without a connection.")
+            return False
+        return True
+
+    def _progress_cb(self, got, total):
+        self._work_sig.emit({"kind": "progress",
+                             "pct": int(got * 100 / total) if total else 0})
+
+    def _toggle_preview(self):
+        track = self._selected_track()
+        if not track or not self._need_reader() or self._busy:
+            return
+        if self._preview_key == track["filename"] and self._preview_player:
+            self._stop_preview()
+            return
+        self._stop_preview()
+        self._set_busy(True, "Fetching preview…")
+        threading.Thread(target=self._preview_thread, args=(track,), daemon=True).start()
+
+    def _preview_thread(self, track):
+        try:
+            dest = self.tmp_dir / _music_sanitize_filename(track["title"])
+            if not (dest.exists() and dest.stat().st_size > 0):
+                self.reader.fetch(track["filename"], str(dest), self._progress_cb)
+            self._work_sig.emit({"kind": "preview", "ok": True,
+                                 "track": track, "path": str(dest)})
+        except Exception as exc:
+            traceback.print_exc()
+            self._work_sig.emit({"kind": "preview", "ok": False,
+                                 "msg": "Could not fetch that preview: " + str(exc)[:180]})
+
+    def _play_file(self, track, path):
+        try:
+            from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+            player = QMediaPlayer(self)
+            output = QAudioOutput(self)
+            player.setAudioOutput(output)
+            player.errorOccurred.connect(self._on_preview_error)
+            player.setSource(QUrl.fromLocalFile(path))
+            player.play()
+            self._preview_player = player
+            self._preview_output = output
+            self._preview_key = track["filename"]
+            self.preview_btn.setText("⏸  Stop preview")
+            self.online_status.setText("♪ Playing “" + track["title"] + "”… (temp file, deleted on close)")
+        except Exception as exc:
+            QMessageBox.warning(self, "Preview failed", "Couldn't play the preview.")
+            self.online_status.setText("Preview failed.")
+
+    def _on_preview_error(self, _error, _error_string):
+        self._stop_preview()
+        QMessageBox.warning(self, "Preview failed",
+                            "The audio player reported an error for that track.")
+
+    def _stop_preview(self):
+        try:
+            if self._preview_player:
+                self._preview_player.stop()
+        except Exception:
+            pass
+        self._preview_player = None
+        self._preview_output = None
+        self._preview_key = None
+        try:
+            self.preview_btn.setText("▶  Preview")
+        except Exception:
+            pass
+
+    def _keep_selected(self):
+        track = self._selected_track()
+        if not track or not self._need_reader() or self._busy:
+            return
+        self._set_busy(True, "Saving “" + track["title"] + "”…")
+        threading.Thread(target=self._keep_thread, args=(track,), daemon=True).start()
+
+    def _keep_thread(self, track):
+        try:
+            dest = self.music_dir / _music_sanitize_filename(track["title"])
+            if not (dest.exists() and dest.stat().st_size > 0):
+                self.reader.fetch(track["filename"], str(dest), self._progress_cb)
+            self._work_sig.emit({"kind": "keep", "ok": True,
+                                 "track": track, "path": str(dest)})
+        except Exception as exc:
+            traceback.print_exc()
+            self._work_sig.emit({"kind": "keep", "ok": False,
+                                 "msg": "Could not save that track: " + str(exc)[:180]})
+
+    def _add_online_to_timeline(self):
+        self._stop_preview()
+        track = self._selected_track()
+        if not track or not self._need_reader() or self._busy:
+            return
+        self._set_busy(True, "Fetching “" + track["title"] + "”…")
+        threading.Thread(target=self._timeline_thread, args=(track,), daemon=True).start()
+
+    def _timeline_thread(self, track):
+        try:
+            dest = self.music_dir / _music_sanitize_filename(track["title"])
+            if not (dest.exists() and dest.stat().st_size > 0):
+                self.reader.fetch(track["filename"], str(dest), self._progress_cb)
+            self._work_sig.emit({"kind": "timeline", "ok": True,
+                                 "track": track, "path": str(dest)})
+        except Exception as exc:
+            traceback.print_exc()
+            self._work_sig.emit({"kind": "timeline", "ok": False,
+                                 "msg": "Could not add to timeline: " + str(exc)[:180]})
+
+    def _add_to_media_pool(self, path):
+        try:
+            if any(getattr(m, "file_path", "") == path for m in self.engine.media_library):
+                return
+            media = MediaLibraryItem(path)
+            self.engine.media_library.append(media)
+            self.engine.media_list.addItem(media.name)
+        except Exception:
+            traceback.print_exc()
+
+    def _place_on_timeline(self, track, path):
+        self._stop_preview()
+        try:
+            added = 0
+            if hasattr(self.engine, "add_music_to_timeline"):
+                added = self.engine.add_music_to_timeline(
+                    [path],
+                    trim_to_video=self.trim_to_video_check.isChecked())
+            else:
+                duration = probe_audio_duration(path) or 60.0
+                try:
+                    start = max((c.get_end_time() for c in self.engine.timeline.clips),
+                                default=0.0)
+                except Exception:
+                    start = 0.0
+                self.engine.timeline.audio_clips.append(
+                    AudioClip(path, start, duration, kind="MUSIC"))
+                try:
+                    self.engine.timeline.update()
+                    self.engine.update_timeline_duration()
+                except Exception:
+                    pass
+                added = 1
+            if added:
+                self.online_status.setText("Added to timeline: " + track["title"])
+                self.footer_status.setText("Added “" + track["title"] + "” to the music lane.")
+            else:
+                self.online_status.setText("Couldn't add that track to the timeline.")
+        except Exception:
+            traceback.print_exc()
+            QMessageBox.warning(self, "Timeline", "Couldn't add it to the timeline.")
+
+    # ---------------------------------------------------------------- local --
+    def _refresh_local(self):
+        found = music_library_scan(self.folder) if self.folder else []
+        for path in self._extra_files:
+            try:
+                if (Path(path).is_file()
+                        and Path(path).suffix.lower() in AUDIO_LIBRARY_EXTENSIONS
+                        and str(path) not in found):
+                    found.append(str(path))
+            except OSError:
+                continue
+        self._all_files = sorted(set(found),
+                                 key=lambda p: (Path(p).name.lower(), p.lower()))
+        try:
+            self.folder_edit.setText(self.folder)
+        except Exception:
+            pass
+        self._apply_local_filter()
+
+    def _apply_local_filter(self):
+        query = self.local_search.text().strip().lower()
+        selected_before = set(self.selected_local_files())
+        self.local_list.clear()
+        shown = 0
+        for path in self._all_files:
+            label = Path(path).name
+            if query and query not in label.lower() and query not in path.lower():
+                continue
+            item = QListWidgetItem(label)
+            item.setToolTip(path)
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            self.local_list.addItem(item)
+            if path in selected_before:
+                item.setSelected(True)
+            shown += 1
+        self.local_count.setText(f"{shown} of {len(self._all_files)} songs")
+        if not self._all_files:
+            self.local_status.setText(
+                "No audio files in this folder. Choose another folder, or use Import Files…")
+        elif not shown:
+            self.local_status.setText("No songs match that search.")
+        else:
+            self.local_status.setText("Select one or more songs, then Add to Timeline at Playhead.")
+        self._update_add_button()
+
+    def _choose_folder(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Choose Music Folder", self.folder or str(Path.home()))
+        if not chosen:
+            return
+        self.folder = chosen
+        self._extra_files = []
+        try:
+            self.settings.setValue("music_library_folder", chosen)
+        except Exception:
+            pass
+        self.local_search.clear()
+        self._refresh_local()
+
+    def _import_files(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Import Music Files", self.folder or str(Path.home()),
+            "Audio (*.mp3 *.wav *.m4a *.aac *.flac *.ogg *.opus *.wma *.aiff *.aif *.alac *.mka);;All (*.*)")
+        if not files:
+            return
+        for path in files:
+            if path not in self._extra_files:
+                self._extra_files.append(path)
+        self.local_search.clear()
+        self._refresh_local()
+
+    def selected_local_files(self):
+        out = []
+        for item in self.local_list.selectedItems():
+            path = item.data(Qt.ItemDataRole.UserRole)
+            if path and path not in out:
+                out.append(path)
+        return out
+
+    def _add_local(self):
+        self._stop_preview()
+        files = self.selected_local_files()
+        if not files:
+            QMessageBox.information(self, "Music Library", "Select at least one song first.")
+            return
+        try:
+            added = self.engine.add_music_to_timeline(
+                files,
+                trim_to_video=self.trim_to_video_check.isChecked())
+        except Exception:
+            traceback.print_exc()
+            added = 0
+        if added:
+            self.local_status.setText(f"Added {added} song{'s' if added != 1 else ''} to the music lane.")
+            self.footer_status.setText(f"Added {added} local song{'s' if added != 1 else ''}.")
+        else:
+            self.local_status.setText("No songs were added — check that they are readable audio files.")
+
+    # --------------------------------------------------------------- actions --
+    def _set_busy(self, busy, message=""):
+        self._busy = busy
+        for button in (self.preview_btn, self.keep_btn):
+            button.setEnabled(not busy)
+        if message:
+            self.online_status.setText(message)
+        self.progress.setVisible(busy)
+        if busy:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(0)
+        self._update_add_button()
+
+    def _update_add_button(self):
+        try:
+            if self._busy:
+                self.add_btn.setEnabled(False)
+                return
+            if self.tabs.currentIndex() == 0:
+                self.add_btn.setEnabled(bool(self.online_list.selectedItems()) and self.reader is not None)
+            else:
+                self.add_btn.setEnabled(bool(self.local_list.selectedItems()))
+        except Exception:
+            pass
+
+    def _add_current(self):
+        if self._busy:
+            return
+        if self.tabs.currentIndex() == 0:
+            self._add_online_to_timeline()
+        else:
+            self._add_local()
+
+    def closeEvent(self, event):
+        self._stop_preview()
+        try:
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
+        super().closeEvent(event)
+
 
 class ColorWheelWidget(QWidget):
     colorChanged = pyqtSignal(float, float)
@@ -4147,30 +6886,89 @@ class FepPreviewGlowBorder(QWidget):
 
 class TimelineWidget(QWidget):
     clip_selected = pyqtSignal(object)
+    audio_clip_selected = pyqtSignal(object)
+    track_selected = pyqtSignal(str, int)  # ('video'|'audio', track_idx)
     playhead_moved = pyqtSignal(float)
     timeline_clicked = pyqtSignal()
+    media_dropped = pyqtSignal(str, int, float, bool)  # file_path, track_idx, start_time, is_audio
+    layout_preset_requested = pyqtSignal(object, str)  # clip, preset_name
+    timeline_changed = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.clips = []
         self.text_clips = []
         self.audio_clips = []
+        # R81: project-wide FX stack + retry/loading scan markers (painted lanes)
+        self.video_fx_layers = []
+        self.retry_markers = []
         self.selected_clip = None
         self.selected_text_clip = None
         self.selected_audio_clip = None
         self.dragging_clip = None
+        self.dragging_audio_clip = None
+        self.trimming_clip = None
+        self.trimming_audio_clip = None
+        self.trim_edge = None  # 'left' or 'right'
+        self.snap_enabled = True
+        self._snap_guide_time = None
         self.drag_start_pos = None
         self.drag_offset = 0
         self.zoom_level = 10.0
         self.scroll_offset = 0
-        self.setMinimumHeight(280)
         self.setMouseTracking(True)
+        self.setAcceptDrops(True)
         self.track_height = 56
-        self.num_tracks = 4
+        self.num_video_tracks = 2
+        self.num_audio_tracks = 2
         self.playhead_position = 0
         self.dragging_playhead = False
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.waveform_threads = []
+        self._sync_track_counts()
+
+    @property
+    def num_tracks(self):
+        return self.num_video_tracks + self.num_audio_tracks
+
+    def _sync_track_counts(self):
+        max_v = max([int(getattr(c, 'track', 0) or 0) for c in self.clips], default=0)
+        max_a = max([int(getattr(a, 'track', 0) or 0) for a in self.audio_clips], default=0)
+        self.num_video_tracks = max(2, self.num_video_tracks, max_v + 1)
+        self.num_audio_tracks = max(2, self.num_audio_tracks, max_a + 1)
+        needed_h = 28 + self.num_tracks * self.track_height + 16
+        self.setMinimumHeight(max(240, needed_h))
+        self.updateGeometry()
+
+    def add_video_track(self):
+        self.num_video_tracks += 1
+        self._sync_track_counts()
+        self.update()
+        self.timeline_changed.emit()
+        return self.num_video_tracks - 1
+
+    def add_audio_track(self):
+        self.num_audio_tracks += 1
+        self._sync_track_counts()
+        self.update()
+        self.timeline_changed.emit()
+        return self.num_audio_tracks - 1
+
+    def _video_track_to_row(self, track):
+        # Video tracks render top-to-bottom: V{N} .. V2, V1 (track 0 = V1 at bottom of video stack)
+        t = max(0, int(track or 0))
+        return max(0, self.num_video_tracks - 1 - t)
+
+    def _audio_track_to_row(self, track):
+        t = max(0, int(track or 0))
+        return self.num_video_tracks + t
+
+    def _row_to_track_info(self, row):
+        if row < 0:
+            return None, -1
+        if row < self.num_video_tracks:
+            return 'video', self.num_video_tracks - 1 - row
+        return 'audio', row - self.num_video_tracks
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -4207,29 +7005,67 @@ class TimelineWidget(QWidget):
         for x in range(56, self.width(), 80):
             painter.drawLine(x, ruler_height, x, self.height())
 
-        track_label_colors = {
-            0: QColor("#a855f7"),
-            1: QColor("#7df9ff"),
-            2: QColor("#00ff88"),
-            3: QColor("#ff8a00"),
-        }
-        track_ids = ["V2", "V1", "A1", "A2"]
-        for track in range(self.num_tracks):
-            y = ruler_height + track * self.track_height
-            # track lane bg (HTML: transparent over #0a0a0e, separator white 0.04)
+        self._sync_track_counts()
+        v_colors = [QColor("#7df9ff"), QColor("#a855f7"), QColor("#38bdf8"), QColor("#c084fc"), QColor("#f472b6")]
+        a_colors = [QColor("#00ff88"), QColor("#ff8a00"), QColor("#34d399"), QColor("#fbbf24")]
+        for row in range(self.num_tracks):
+            y = ruler_height + row * self.track_height
+            kind, trk_idx = self._row_to_track_info(row)
+            is_divider = (kind == 'audio' and trk_idx == 0)
+            if is_divider:
+                painter.setPen(QPen(QColor(125, 249, 255, 50), 2))
+                painter.drawLine(0, y, self.width(), y)
             painter.setPen(QPen(QColor(255, 255, 255, 10), 1))
             painter.drawLine(0, y + self.track_height, self.width(), y + self.track_height)
-            # gutter 56px bg #0f0f14 + right border
             painter.fillRect(0, y, 56, self.track_height, QColor("#0f0f14"))
             painter.setPen(QPen(QColor(255, 255, 255, 15), 1))
             painter.drawLine(56, y, 56, y + self.track_height)
-            c = track_label_colors.get(track, QColor("#7df9ff"))
+            if kind == 'video':
+                c = v_colors[trk_idx % len(v_colors)]
+                label = f"V{trk_idx + 1}"
+            else:
+                c = a_colors[trk_idx % len(a_colors)]
+                label = f"A{trk_idx + 1}"
             painter.setPen(c)
             painter.setFont(QFont("Inter", 9, QFont.Weight.Bold))
-            painter.drawText(8, y + 24, track_ids[track] if track < len(track_ids) else f"T{track}")
+            painter.drawText(8, y + 24, label)
             painter.setBrush(QBrush(QColor(c.red(), c.green(), c.blue(), 153)))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(12, y + 32, 24, 4, 2, 2)
+
+        # R81: retry-scan review markers (behind clips) and FX range bands.
+        try:
+            for _mk in list(getattr(self, 'retry_markers', []) or []):
+                try:
+                    _s, _e = float(_mk[0]), float(_mk[1])
+                except Exception:
+                    continue
+                _x0 = int(self.time_to_x(_s))
+                _x1 = int(self.time_to_x(_e))
+                if _x1 <= _x0:
+                    _x1 = _x0 + 2
+                painter.fillRect(_x0, ruler_height, max(2, _x1 - _x0),
+                                 self.height() - ruler_height, QColor(255, 60, 90, 30))
+                painter.fillRect(_x0, ruler_height, max(2, _x1 - _x0), 2, QColor(255, 60, 90, 190))
+        except Exception:
+            pass
+        try:
+            _fx_band_y = max(1, ruler_height - 4)
+            for _fx in list(getattr(self, 'video_fx_layers', []) or []):
+                try:
+                    _fs = _fx.get('start')
+                    _fe = _fx.get('end')
+                    _fx0 = int(self.time_to_x(float(_fs))) if _fs is not None else 0
+                    _fx1 = int(self.time_to_x(float(_fe))) if _fe is not None else self.width()
+                except Exception:
+                    continue
+                if _fx1 <= _fx0:
+                    _fx1 = _fx0 + 2
+                _col = QColor(fx_clean_color(_fx.get('color'), '#ff69b4'))
+                _col.setAlpha(210)
+                painter.fillRect(_fx0, _fx_band_y, max(2, _fx1 - _fx0), 3, _col)
+        except Exception:
+            pass
 
         # Empty timeline stays empty — no placeholder clips.
         # Real clips are drawn below from self.clips only.
@@ -4238,8 +7074,8 @@ class TimelineWidget(QWidget):
 
         for tc in self.text_clips:
             x = self.time_to_x(tc.start_time)
-            w = int(tc.duration * self.zoom_level)
-            y = ruler_height + 2 * self.track_height + 8
+            w = max(int(tc.duration * self.zoom_level), 20)
+            y = ruler_height + self._video_track_to_row(0) * self.track_height + 8
             h = self.track_height - 16
             painter.setBrush(QBrush(QColor("#c084fc")))
             painter.setPen(QPen(QColor(0,0,0,50), 1))
@@ -4252,17 +7088,31 @@ class TimelineWidget(QWidget):
 
         for ac in self.audio_clips:
             x = self.time_to_x(ac.start_time)
-            w = max(int(ac.duration * self.zoom_level), 10)
-            y = ruler_height + 2 * self.track_height + 8
+            w = max(int(ac.duration * self.zoom_level), 20)
+            a_row = self._audio_track_to_row(getattr(ac, 'track', 0))
+            y = ruler_height + a_row * self.track_height + 8
             h = self.track_height - 16
-            painter.setBrush(QBrush(QColor("#00ff88")))
-            painter.setPen(QPen(QColor(0,0,0,50), 1))
+            is_sel = (ac == self.selected_audio_clip)
+            ac_col = QColor("#ff8a00") if getattr(ac, 'kind', 'VO') == 'MUSIC' else QColor("#00ff88")
+            if is_sel:
+                painter.setPen(QPen(QColor("#ffffff"), 2))
+                ac_col = ac_col.lighter(120)
+            else:
+                painter.setPen(QPen(QColor(0,0,0,50), 1))
+            painter.setBrush(QBrush(ac_col))
             painter.drawRoundedRect(x, y, w, h, 12, 12)
-            painter.setPen(QColor(0,0,0,180))
+            painter.setPen(QColor(0,0,0,190))
             painter.setFont(QFont("Inter", 8, QFont.Weight.Bold))
             painter.drawText(x + 12, y + 18, Path(ac.file_path).name[:30])
             painter.setFont(QFont("Inter", 7))
-            painter.drawText(x + 12, y + h - 8, f"VO {ac.duration:.1f}s")
+            painter.drawText(x + 12, y + h - 8,
+                             f"{getattr(ac, 'kind', 'VO')} • A{int(getattr(ac, 'track', 0) or 0) + 1} • {ac.duration:.1f}s")
+
+        # Magnetic snap guide line (visible while dragging/trimming)
+        if getattr(self, '_snap_guide_time', None) is not None:
+            sx = int((float(self._snap_guide_time) - self.scroll_offset) * self.zoom_level)
+            painter.setPen(QPen(QColor('#ffd166'), 2, Qt.PenStyle.DashLine))
+            painter.drawLine(sx, 0, sx, self.height())
 
         # EXACT HTML playhead: cyan/50 full-height line + 12x8 top handle
         painter.setPen(QPen(QColor(125, 249, 255, 128), 1))
@@ -4286,16 +7136,12 @@ class TimelineWidget(QWidget):
     def draw_clip(self, painter, clip, ruler_height):
         x = self.time_to_x(clip.start_time)
         width = max(int(clip.get_trimmed_duration() * self.zoom_level), 40)
-        y = ruler_height + clip.track * self.track_height + 8
+        v_row = self._video_track_to_row(getattr(clip, 'track', 0))
+        y = ruler_height + v_row * self.track_height + 8
         height = self.track_height - 16
 
-        track_palette = {
-            0: QColor("#a855f7"),
-            1: QColor("#7df9ff"),
-            2: QColor("#00ff88"),
-            3: QColor("#ff8a00"),
-        }
-        base_color = track_palette.get(clip.track, QColor("#7df9ff"))
+        v_palette = [QColor("#7df9ff"), QColor("#a855f7"), QColor("#38bdf8"), QColor("#c084fc"), QColor("#f472b6")]
+        base_color = v_palette[int(getattr(clip, 'track', 0) or 0) % len(v_palette)]
         
         if clip == self.selected_clip:
             painter.setPen(QPen(QColor(255,255,255,80), 1))
@@ -4340,7 +7186,8 @@ class TimelineWidget(QWidget):
         except Exception:
             _dur = 0.0
         _ch = getattr(clip, 'audio_streams', 1) or 1
-        painter.drawText(QRectF(x + 42, y + 20, width - 54, 10), f"{_dur:.1f}s • {_ch}CH")
+        _lr_tag = " • SbS" if getattr(clip, 'layout_rect', None) else ""
+        painter.drawText(QRectF(x + 42, y + 20, width - 54, 10), f"V{int(getattr(clip, 'track', 0) or 0) + 1} • {_dur:.1f}s • {_ch}CH{_lr_tag}")
 
         if clip.track >= 2:
             import random
@@ -4369,7 +7216,7 @@ class TimelineWidget(QWidget):
     def y_to_track(self, y, ruler_height=28):
         if y < ruler_height:
             return -1
-        return max(0, min(self.num_tracks - 1, (y - ruler_height) // self.track_height))
+        return max(0, min(self.num_tracks - 1, int((y - ruler_height) // self.track_height)))
 
     def set_playhead_position(self, time, auto_scroll=True, emit_signal=True):
         self.playhead_position = max(0, time)
@@ -4387,27 +7234,94 @@ class TimelineWidget(QWidget):
         if emit_signal:
             self.playhead_moved.emit(self.playhead_position)
 
-    def get_snap_time(self, time):
-        snap_threshold_pixels = 15
-        snap_threshold_time = snap_threshold_pixels / self.zoom_level
+    def _snap_targets(self, exclude_clip=None, exclude_audio=None):
+        targets = [0.0]
+        if not self.dragging_playhead:
+            targets.append(float(getattr(self, 'playhead_position', 0.0) or 0.0))
+        for clip in self.clips:
+            if clip is exclude_clip:
+                continue
+            targets.append(float(clip.start_time))
+            targets.append(float(clip.get_end_time()))
+        for ac in self.audio_clips:
+            if ac is exclude_audio:
+                continue
+            targets.append(float(ac.start_time))
+            targets.append(float(ac.get_end_time()))
+        return targets
+
+    def get_snap_time(self, time, exclude_clip=None, exclude_audio=None, record_guide=False):
+        if not getattr(self, 'snap_enabled', True):
+            if record_guide:
+                self._snap_guide_time = None
+            return time
+        snap_threshold_pixels = 14
+        snap_threshold_time = snap_threshold_pixels / max(0.01, self.zoom_level)
         closest_snap = None
         min_dist = float('inf')
-
-        if abs(time) < snap_threshold_time:
-            closest_snap = 0
-            min_dist = abs(time)
-
-        for clip in self.clips:
-            dist_start = abs(time - clip.start_time)
-            if dist_start < snap_threshold_time and dist_start < min_dist:
-                min_dist = dist_start
-                closest_snap = clip.start_time
-            dist_end = abs(time - clip.get_end_time())
-            if dist_end < snap_threshold_time and dist_end < min_dist:
-                min_dist = dist_end
-                closest_snap = clip.get_end_time()
-
+        for target in self._snap_targets(exclude_clip=exclude_clip, exclude_audio=exclude_audio):
+            dist = abs(time - target)
+            if dist < snap_threshold_time and dist < min_dist:
+                min_dist = dist
+                closest_snap = target
+        if record_guide:
+            self._snap_guide_time = closest_snap
         return closest_snap if closest_snap is not None else time
+
+    def _snap_move_start(self, new_start, dur, exclude_clip=None, exclude_audio=None):
+        """Snap either the clip's start edge OR end edge to the nearest timeline target."""
+        if not getattr(self, 'snap_enabled', True):
+            self._snap_guide_time = None
+            return max(0.0, new_start)
+        snap_threshold_time = 14.0 / max(0.01, self.zoom_level)
+        best_start = new_start
+        best_guide = None
+        min_dist = snap_threshold_time
+        for target in self._snap_targets(exclude_clip=exclude_clip, exclude_audio=exclude_audio):
+            ds = abs(new_start - target)
+            if ds < min_dist:
+                min_dist = ds
+                best_start = target
+                best_guide = target
+            de = abs((new_start + dur) - target)
+            if de < min_dist:
+                min_dist = de
+                best_start = max(0.0, target - dur)
+                best_guide = target
+        self._snap_guide_time = best_guide
+        return max(0.0, best_start)
+
+    def trim_audio_to_video_end(self):
+        """Clamp overflowing audio/music clips so they stop cleanly at the end of the last video clip."""
+        if not self.clips or not self.audio_clips:
+            return 0
+        vid_end = max(float(c.get_end_time()) for c in self.clips)
+        changed = 0
+        kept = []
+        for ac in self.audio_clips:
+            st = float(getattr(ac, 'start_time', 0.0) or 0.0)
+            dur = float(getattr(ac, 'duration', 0.0) or 0.0)
+            if st >= vid_end - 0.01:
+                changed += 1
+                continue
+            if st + dur > vid_end + 0.01:
+                ac.duration = max(0.1, vid_end - st)
+                changed += 1
+            kept.append(ac)
+        if changed:
+            self.audio_clips = kept
+            self._sync_track_counts()
+            self.update()
+        return changed
+
+    def _hit_clip_edge(self, click_x, start_time, end_time, tol_px=10):
+        sx = self.time_to_x(start_time)
+        ex = self.time_to_x(end_time)
+        if abs(click_x - sx) <= tol_px and (ex - sx) > tol_px * 1.5:
+            return 'left'
+        if abs(click_x - ex) <= tol_px and (ex - sx) > tol_px * 1.5:
+            return 'right'
+        return None
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -4417,77 +7331,285 @@ class TimelineWidget(QWidget):
             click_time = self.get_snap_time(raw_time)
 
             if click_y < 28:
-                # Ruler / playhead: whole-timeline preview mode
                 self.timeline_clicked.emit()
                 self.dragging_playhead = True
                 self.set_playhead_position(click_time, auto_scroll=True)
                 return
-                
-            clicked_track = self.y_to_track(click_y)
-            if clicked_track < 0:
+
+            clicked_row = self.y_to_track(click_y)
+            if clicked_row < 0:
                 return
-                
-            for clip in reversed(self.clips):
-                if (clip.track == clicked_track and clip.start_time <= click_time <= clip.get_end_time()):
-                    self.selected_clip = clip
-                    self.dragging_clip = clip
-                    self.drag_start_pos = click_time
-                    self.drag_offset = click_time - clip.start_time
-                    self.clip_selected.emit(clip)
-                    self.update()
-                    return
-                    
-            # Empty track click: sequence mode, clear clip selection.
-            # FIX: Also move playhead to click position so preview doesn't stay black
+            kind, trk_idx = self._row_to_track_info(clicked_row)
+
+            if kind == 'video':
+                for clip in reversed(self.clips):
+                    if int(getattr(clip, 'track', 0) or 0) == trk_idx:
+                        edge = self._hit_clip_edge(click_x, clip.start_time, clip.get_end_time())
+                        if edge:
+                            self.selected_clip = clip
+                            self.selected_audio_clip = None
+                            self.trimming_clip = clip
+                            self.trim_edge = edge
+                            self.clip_selected.emit(clip)
+                            self.track_selected.emit('video', trk_idx)
+                            self.update()
+                            return
+                        if clip.start_time <= raw_time <= clip.get_end_time():
+                            self.selected_clip = clip
+                            self.selected_audio_clip = None
+                            self.dragging_clip = clip
+                            self.drag_start_pos = raw_time
+                            self.drag_offset = raw_time - clip.start_time
+                            self.clip_selected.emit(clip)
+                            self.track_selected.emit('video', trk_idx)
+                            self.update()
+                            return
+            elif kind == 'audio':
+                for ac in reversed(self.audio_clips):
+                    if int(getattr(ac, 'track', 0) or 0) == trk_idx:
+                        edge = self._hit_clip_edge(click_x, ac.start_time, ac.get_end_time())
+                        if edge:
+                            self.selected_audio_clip = ac
+                            self.selected_clip = None
+                            self.trimming_audio_clip = ac
+                            self.trim_edge = edge
+                            self.audio_clip_selected.emit(ac)
+                            self.track_selected.emit('audio', trk_idx)
+                            self.update()
+                            return
+                        if ac.start_time <= raw_time <= ac.get_end_time():
+                            self.selected_audio_clip = ac
+                            self.selected_clip = None
+                            self.dragging_audio_clip = ac
+                            self.drag_start_pos = raw_time
+                            self.drag_offset = raw_time - ac.start_time
+                            self.audio_clip_selected.emit(ac)
+                            self.track_selected.emit('audio', trk_idx)
+                            self.update()
+                            return
+
             self.selected_clip = None
+            self.selected_audio_clip = None
             self.set_playhead_position(click_time, auto_scroll=True)
             self.timeline_clicked.emit()
+            self.track_selected.emit(kind, trk_idx)
             self.update()
 
     def mouseMoveEvent(self, event):
         click_x = event.position().x()
+        click_y = event.position().y()
         raw_time = self.x_to_time(click_x)
-        click_time = self.get_snap_time(raw_time)
 
         if self.dragging_playhead:
-            self.set_playhead_position(click_time, auto_scroll=True)
+            self.set_playhead_position(self.get_snap_time(raw_time, record_guide=True), auto_scroll=True)
             return
-        if self.dragging_clip:
-            new_time = click_time - self.drag_offset
-            snapped_start = self.get_snap_time(new_time)
 
-            new_track = self.y_to_track(event.position().y())
-            if new_track >= 0:
-                self.dragging_clip.start_time = max(0, snapped_start)
-                self.dragging_clip.track = new_track
-                self.update()
+        # Interactive edge-trimming (slices off the dragged portion live)
+        if self.trimming_clip is not None:
+            clip = self.trimming_clip
+            t = max(0.0, self.get_snap_time(raw_time, exclude_clip=clip, record_guide=True))
+            if self.trim_edge == 'left':
+                end_t = float(clip.get_end_time())
+                t = max(0.0, min(end_t - 0.1, t))
+                delta = t - float(clip.start_time)
+                new_in = float(clip.in_point) + delta
+                if new_in < 0.0:
+                    t = float(clip.start_time) - float(clip.in_point)
+                    new_in = 0.0
+                clip.in_point = new_in
+                clip.start_time = max(0.0, t)
+            else:
+                min_end = float(clip.start_time) + 0.1
+                new_end = max(min_end, t)
+                new_out = float(clip.in_point) + (new_end - float(clip.start_time))
+                max_dur = float(getattr(clip, 'duration', new_out) or new_out)
+                clip.out_point = min(max_dur, max(float(clip.in_point) + 0.1, new_out))
+            self.update()
+            return
+
+        if self.trimming_audio_clip is not None:
+            ac = self.trimming_audio_clip
+            t = max(0.0, self.get_snap_time(raw_time, exclude_audio=ac, record_guide=True))
+            if self.trim_edge == 'left':
+                end_t = float(ac.get_end_time())
+                t = max(0.0, min(end_t - 0.1, t))
+                delta = t - float(ac.start_time)
+                new_in = max(0.0, float(getattr(ac, 'in_point', 0.0) or 0.0) + delta)
+                actual_delta = new_in - float(getattr(ac, 'in_point', 0.0) or 0.0)
+                ac.in_point = new_in
+                ac.start_time = max(0.0, float(ac.start_time) + actual_delta)
+                ac.duration = max(0.1, end_t - ac.start_time)
+            else:
+                min_end = float(ac.start_time) + 0.1
+                ac.duration = max(0.1, max(min_end, t) - float(ac.start_time))
+            self.update()
+            return
+
+        if self.dragging_clip:
+            new_time = raw_time - self.drag_offset
+            snapped_start = self._snap_move_start(
+                new_time, float(self.dragging_clip.get_trimmed_duration()), exclude_clip=self.dragging_clip)
+            if click_y < 28:
+                new_v = self.add_video_track()
+                self.dragging_clip.track = new_v
+            else:
+                row = self.y_to_track(click_y)
+                kind, trk_idx = self._row_to_track_info(row)
+                if kind == 'video':
+                    self.dragging_clip.track = max(0, trk_idx)
+            self.dragging_clip.start_time = max(0.0, snapped_start)
+            self.update()
+            return
+
+        if self.dragging_audio_clip:
+            new_time = raw_time - self.drag_offset
+            snapped_start = self._snap_move_start(
+                new_time, float(self.dragging_audio_clip.duration), exclude_audio=self.dragging_audio_clip)
+            if click_y >= 28 + self.num_tracks * self.track_height - 4:
+                new_a = self.add_audio_track()
+                self.dragging_audio_clip.track = new_a
+            else:
+                row = self.y_to_track(click_y)
+                kind, trk_idx = self._row_to_track_info(row)
+                if kind == 'audio':
+                    self.dragging_audio_clip.track = max(0, trk_idx)
+            self.dragging_audio_clip.start_time = max(0.0, snapped_start)
+            self.update()
+            return
+
+        # Hover cursor feedback for clip edge trimming
+        row = self.y_to_track(click_y)
+        hover_edge = False
+        if row >= 0:
+            kind, trk_idx = self._row_to_track_info(row)
+            if kind == 'video':
+                for clip in self.clips:
+                    if int(getattr(clip, 'track', 0) or 0) == trk_idx and self._hit_clip_edge(click_x, clip.start_time, clip.get_end_time()):
+                        hover_edge = True
+                        break
+            elif kind == 'audio':
+                for ac in self.audio_clips:
+                    if int(getattr(ac, 'track', 0) or 0) == trk_idx and self._hit_clip_edge(click_x, ac.start_time, ac.get_end_time()):
+                        hover_edge = True
+                        break
+        self.setCursor(Qt.CursorShape.SizeHorCursor if hover_edge else Qt.CursorShape.ArrowCursor)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            changed = bool(self.dragging_clip or self.dragging_audio_clip or self.trimming_clip or self.trimming_audio_clip)
             self.dragging_clip = None
+            self.dragging_audio_clip = None
+            self.trimming_clip = None
+            self.trimming_audio_clip = None
+            self.trim_edge = None
             self.drag_start_pos = None
             self.dragging_playhead = False
+            self._snap_guide_time = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.update()
+            if changed:
+                self._sync_track_counts()
+                self.timeline_changed.emit()
+
+    def dragEnterEvent(self, event):
+        md = event.mimeData()
+        if md.hasUrls() or md.hasFormat("application/x-fep-media") or md.hasText():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        md = event.mimeData()
+        if md.hasUrls() or md.hasFormat("application/x-fep-media") or md.hasText():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        md = event.mimeData()
+        file_paths = []
+        if md.hasFormat("application/x-fep-media"):
+            try:
+                p = bytes(md.data("application/x-fep-media")).decode("utf-8", errors="ignore").strip()
+                if p:
+                    file_paths.append(p)
+            except Exception:
+                pass
+        if not file_paths and md.hasUrls():
+            for u in md.urls():
+                lp = u.toLocalFile()
+                if lp and os.path.exists(lp):
+                    file_paths.append(lp)
+        if not file_paths and md.hasText():
+            txt = md.text().strip()
+            if txt and os.path.exists(txt):
+                file_paths.append(txt)
+        if not file_paths:
+            event.ignore()
+            return
+        pos = event.position()
+        drop_time = max(0.0, self.get_snap_time(self.x_to_time(pos.x())))
+        row = self.y_to_track(pos.y())
+        kind, trk_idx = self._row_to_track_info(row) if row >= 0 else ('video', 0)
+        for fp in file_paths:
+            ext = Path(fp).suffix.lower()
+            is_audio = ext in AUDIO_LIBRARY_EXTENSIONS
+            if is_audio:
+                a_trk = trk_idx if kind == 'audio' else 0
+                self.media_dropped.emit(fp, max(0, a_trk), drop_time, True)
+            else:
+                v_trk = trk_idx if kind == 'video' else 0
+                self.media_dropped.emit(fp, max(0, v_trk), drop_time, False)
+        event.acceptProposedAction()
 
     def contextMenuEvent(self, event):
         click_x = event.pos().x()
         click_y = event.pos().y()
         click_time = self.x_to_time(click_x)
-        clicked_track = self.y_to_track(click_y)
-        
+        clicked_row = self.y_to_track(click_y)
+        kind, trk_idx = self._row_to_track_info(clicked_row) if clicked_row >= 0 else (None, -1)
+
         menu = QMenu(self)
         menu.setStyleSheet("QMenu { background: #1f2937; color: white; } QMenu::item:selected { background: #3b82f6; }")
-        
-        # Check if we right-clicked on a clip
+
         target_clip = None
-        for clip in reversed(self.clips):
-            if clip.track == clicked_track and clip.start_time <= click_time <= clip.get_end_time():
-                target_clip = clip
-                break
+        target_audio = None
+        if kind == 'video':
+            for clip in reversed(self.clips):
+                if int(getattr(clip, 'track', 0) or 0) == trk_idx and clip.start_time <= click_time <= clip.get_end_time():
+                    target_clip = clip
+                    break
+        elif kind == 'audio':
+            for ac in reversed(self.audio_clips):
+                if int(getattr(ac, 'track', 0) or 0) == trk_idx and ac.start_time <= click_time <= ac.get_end_time():
+                    target_audio = ac
+                    break
+
+        if target_audio:
+            self.selected_audio_clip = target_audio
+            self.selected_clip = None
+            self.update()
+            rm_a = menu.addAction("Remove Audio Clip")
+            rm_a.triggered.connect(lambda: (self.audio_clips.remove(target_audio) if target_audio in self.audio_clips else None, self.timeline_changed.emit(), self.update()))
 
         if target_clip:
             self.selected_clip = target_clip
+            self.selected_audio_clip = None
             self.update()
-            
+
+            layout_menu = menu.addMenu("Layout / Side-by-Side")
+            for pname, plabel in [
+                ("auto_sbs", "Auto Side-by-Side (50/50)"),
+                ("interactive", "Move / Resize on Player"),
+                ("left", "Left Half"),
+                ("right", "Right Half"),
+                ("top", "Top Half"),
+                ("bottom", "Bottom Half"),
+                ("full", "Full Frame (Reset)"),
+            ]:
+                la = layout_menu.addAction(plabel)
+                la.triggered.connect(lambda checked, c=target_clip, p=pname: self.layout_preset_requested.emit(c, p))
+
             trans_menu = menu.addMenu("Add Transition")
             for t_name in ["fade", "fadeblack", "fadewhite", "wipeleft", "wiperight", "wipeup", "wipedown",
                            "slideleft", "slideright", "slideup", "slidedown",
@@ -4549,6 +7671,7 @@ class TimelineWidget(QWidget):
 
     def add_clip(self, clip):
         self.clips.append(clip)
+        self._sync_track_counts()
         worker = WaveformWorker(clip.file_path)
         worker.finished.connect(self.waveform_ready)
         self.waveform_threads.append(worker)
@@ -4569,10 +7692,26 @@ class TimelineWidget(QWidget):
                 self.selected_clip = None
             self.update()
 
+    def remove_clips_for_file(self, file_path):
+        """Remove every clip sourced from `file_path`; returns how many (R80)."""
+        doomed = [c for c in list(self.clips)
+                  if getattr(c, 'file_path', '') == file_path]
+        removed = 0
+        for clip in doomed:
+            try:
+                self.remove_clip(clip)
+                removed += 1
+            except Exception:
+                pass
+        return removed
+
     def clear_timeline(self):
         self.clips.clear()
+        self.audio_clips.clear()
         self.selected_clip = None
+        self.selected_audio_clip = None
         self.playhead_position = 0
+        self._sync_track_counts()
         self.update()
 
     def zoom_in(self):
@@ -4771,14 +7910,15 @@ class ProxyWorker(QThread):
             except:
                 duration = 0
 
+        tmp_proxy = self.proxy_path + ".tmp.mkv"
         cmd = [
             'ffmpeg', '-y', '-v', 'warning', '-stats', '-stats_period', '0.25',
             '-i', self.original_path,
             '-map', '0:v?', '-map', '0:a?',
-            '-vf', 'scale=-2:720',
-            '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28',
+            '-vf', 'scale=-8:720,format=yuv420p',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28', '-pix_fmt', 'yuv420p',
             '-c:a', 'copy',
-            self.proxy_path
+            tmp_proxy
         ]
         try:
             self._process = subprocess.Popen(
@@ -4802,11 +7942,23 @@ class ProxyWorker(QThread):
                     self.progress.emit(self.original_path, pct)
 
             self._process.wait()
-            success = self._process.returncode == 0
+            success = self._process.returncode == 0 and os.path.exists(tmp_proxy) and os.path.getsize(tmp_proxy) > 0
             if success:
+                os.replace(tmp_proxy, self.proxy_path)
                 self.progress.emit(self.original_path, 100)
+            else:
+                try:
+                    if os.path.exists(tmp_proxy):
+                        os.remove(tmp_proxy)
+                except Exception:
+                    pass
             self.proxy_done.emit(self.original_path, self.proxy_path, success)
         except Exception as e:
+            try:
+                if os.path.exists(tmp_proxy):
+                    os.remove(tmp_proxy)
+            except Exception:
+                pass
             self.log.emit(f"Proxy error {self.original_path}: {e}")
             self.proxy_done.emit(self.original_path, self.proxy_path, False)
         finally:
@@ -4835,7 +7987,7 @@ class ProxyManager(QObject):
     def add_job(self, file_path):
         if not os.path.exists(file_path):
             return
-        proxy_name = hashlib.md5(file_path.encode('utf-8')).hexdigest() + ".mkv"
+        proxy_name = hashlib.md5(file_path.encode('utf-8')).hexdigest() + "_v2.mkv"
         proxy_path = os.path.join(self.proxy_dir, proxy_name)
         
         if os.path.exists(proxy_path):
@@ -4918,7 +8070,20 @@ class ProxyManager(QObject):
         if p and os.path.exists(p):
             return p
         return file_path
-    
+
+    def cancel(self, file_path):
+        """Drop queued proxy work for one file (R80).
+
+        A finished proxy stays in proxy_map so re-adding the media reuses it;
+        only work that has not started is discarded.
+        """
+        try:
+            self.queue = [j for j in self.queue if j and j[0] != file_path]
+            self.total_jobs_initial = len(self.queue) + (1 if self.active_worker else 0)
+            return True
+        except Exception:
+            return False
+
     def stop_all(self):
         """Accessibility: allow cancelling proxy generation"""
         self.queue.clear()
@@ -5079,6 +8244,3641 @@ def render_timelapse_subclip(src_path, in_point, out_point, speed, dest_path, lo
         return False, 0
 
 
+# =============================================================================
+# R81 - AI CUT STUDIO (local, deterministic, no API keys)
+#   * retry / death-screen candidate scanner - the user reviews before cutting
+#   * layered video FX with optional time ranges (FFmpeg export + preview)
+#   * generated intro / title-card sequences
+# =============================================================================
+
+VIDEO_FX_PRESETS = {
+    'tint':      {'label': 'Color tint',               'color': True,  'color2': False, 'animated': False, 'default': 60},
+    'sparkle':   {'label': 'Sparkle twinkle (background)', 'color': True, 'color2': False, 'animated': True, 'default': 55},
+    'shooting':  {'label': 'Shooting stars (optional)', 'color': True, 'color2': False, 'animated': True, 'default': 55},
+    'gradient':  {'label': 'Gradient wash (animated)', 'color': True,  'color2': True,  'animated': True,  'default': 65},
+    'glow':      {'label': 'Glow / bloom',             'color': False, 'color2': False, 'animated': False, 'default': 55},
+    'vignette':  {'label': 'Vignette',                 'color': False, 'color2': False, 'animated': False, 'default': 55},
+    'grain':     {'label': 'Film grain (animated)',    'color': False, 'color2': False, 'animated': True,  'default': 45},
+    'blur':      {'label': 'Soft blur',                'color': False, 'color2': False, 'animated': False, 'default': 45},
+    'pixelate':  {'label': 'Pixelate / retro',         'color': False, 'color2': False, 'animated': False, 'default': 55},
+    'sharpen':   {'label': 'Sharpen',                  'color': False, 'color2': False, 'animated': False, 'default': 50},
+    'vhs':       {'label': 'VHS glitch (animated)',    'color': False, 'color2': False, 'animated': True,  'default': 55},
+    'border':    {'label': 'Border frame',             'color': True,  'color2': False, 'animated': False, 'default': 55},
+    'letterbox': {'label': 'Cinematic bars',           'color': False, 'color2': False, 'animated': False, 'default': 100},
+    'sepia':     {'label': 'Sepia',                    'color': False, 'color2': False, 'animated': False, 'default': 70},
+    'bw':        {'label': 'Black & white',            'color': False, 'color2': False, 'animated': False, 'default': 100},
+}
+
+AI_FX_COLORS = {
+    'hot pink': '#ff4fd8', 'neon pink': '#ff4fd8', 'rose': '#ff5c8a',
+    'pink': '#ff69b4', 'magenta': '#ff4fd8', 'fuchsia': '#ff4fd8',
+    'red': '#ff3b3b', 'orange': '#ff8a00', 'gold': '#ffd166',
+    'yellow': '#ffe066', 'lime': '#b6ff3b', 'green': '#39ff88',
+    'teal': '#2ee6c8', 'cyan': '#7df9ff', 'blue': '#4f9dff',
+    'purple': '#a855f7', 'violet': '#b388ff', 'lavender': '#cbb6ff',
+    'white': '#ffffff', 'black': '#111111', 'peach': '#ffb38a',
+    'rainbow': '#ff4fd8', 'silver': '#dfe7f1',
+}
+
+_fx_id_counter = [0]
+
+
+def fx_clean_color(value, fallback='#ff69b4'):
+    """Return a safe #rrggbb string (FFmpeg filter args never get raw input)."""
+    try:
+        h = str(value or '').strip().lower()
+        if h.startswith('#'):
+            h = h[1:]
+        if len(h) == 3:
+            h = ''.join(c * 2 for c in h)
+        if len(h) == 6:
+            int(h, 16)
+            return '#' + h
+    except Exception:
+        pass
+    return fallback
+
+
+def fx_hex_to_rgb(value, fallback=(255, 105, 180)):
+    try:
+        h = fx_clean_color(value, '').lstrip('#')
+        if len(h) == 6:
+            return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+    except Exception:
+        pass
+    return fallback
+
+
+def _fx_speed_value(value):
+    """Speed 0 is a real setting; blank or junk values mean the 50 default."""
+    if value is None:
+        return 50.0
+    try:
+        return float(value)
+    except Exception:
+        return 50.0
+
+
+_FX_AREA_AUTO = object()  # "area not given": the effect covers the frame
+# Wall-clock origin for the preview twinkle. Rebuilding the mpv lavfi graph
+# restarts its T at 0; adding this offset keeps the phase continuous so a
+# slider change never freezes the stars at the start of their cycle.
+_FX_PREVIEW_T0 = time.monotonic()
+
+
+def fx_new_layer(preset, color=None, color2=None, intensity=None, start=None, end=None,
+                 speed=50, name=None, protect_faces=None, area=_FX_AREA_AUTO, pink=None,
+                 holes=None, bg_only=None):
+    preset = str(preset or '').strip().lower()
+    if preset not in VIDEO_FX_PRESETS:
+        preset = 'tint'
+    meta = VIDEO_FX_PRESETS[preset]
+    _fx_id_counter[0] += 1
+    try:
+        lid = 'fx%d_%d' % (int(time.time() * 1000) % 100000000, _fx_id_counter[0])
+    except Exception:
+        lid = 'fx%d' % _fx_id_counter[0]
+    if meta['color']:
+        if preset == 'gradient':
+            _fx_default = '#ff4fd8'
+        elif preset == 'sparkle':
+            _fx_default = '#ffd1de'
+        elif preset == 'shooting':
+            _fx_default = '#fff1f8'
+        else:
+            _fx_default = '#ff69b4'
+        color = fx_clean_color(color, _fx_default)
+    else:
+        color = None
+    if meta['color2']:
+        color2 = fx_clean_color(color2, '#7df9ff')
+    else:
+        color2 = None
+    try:
+        val = float(intensity if intensity is not None else meta['default'])
+    except Exception:
+        val = float(meta['default'])
+    try:
+        _pink_default = 35 if preset == 'sparkle' else 0
+        _pink_v = (_pink_default if pink is None
+                   else int(round(float(pink))))
+    except Exception:
+        _pink_v = 35 if preset == 'sparkle' else 0
+    if area is _FX_AREA_AUTO:
+        # Sparkle covers the whole video out of the box. Exclusion boxes
+        # (holes) are how faces/clothes are kept clean.
+        area = None
+    _area_v = fx_area_value({'area': area})
+    _holes_v = fx_holes_value({'holes': holes})
+    return {
+        'id': lid,
+        'preset': preset,
+        'name': str(name or meta['label']),
+        'color': color,
+        'color2': color2,
+        'intensity': max(0, min(100, int(round(val)))),
+        'speed': max(0, min(100, int(round(_fx_speed_value(speed))))),
+        'protect_faces': bool(preset in ('sparkle', 'shooting')
+                             if protect_faces is None
+                             else protect_faces),
+        'bg_only': bool(preset in ('sparkle', 'shooting')
+                        if bg_only is None
+                        else bg_only),
+        'start': None if start is None else max(0.0, float(start)),
+        'end': None if end is None else max(0.0, float(end)),
+        'pink': max(0, min(100, _pink_v)),
+        'area': None if _area_v is None else list(_area_v),
+        'holes': [list(h) for h in _holes_v],
+    }
+
+
+def fx_normalize_layer(layer):
+    """Validate a project/AI layer dict; returns a clean dict or None."""
+    if not isinstance(layer, dict):
+        return None
+    preset = str(layer.get('preset') or '').strip().lower()
+    if preset not in VIDEO_FX_PRESETS:
+        return None
+
+    def _num(v):
+        try:
+            return max(0.0, float(v))
+        except Exception:
+            return None
+
+    start = _num(layer.get('start'))
+    end = _num(layer.get('end'))
+    if start is not None and end is not None and end <= start:
+        end = start + 1.0
+    area = layer.get('area')
+    # Projects from before cut-outs stored an automatic glow patch in every
+    # sparkle layer. That is the square the user sees on load; migrate the
+    # untouched auto patch to the whole frame (cut-outs are the new way to
+    # keep faces clear).
+    if (preset in ('sparkle', 'shooting') and area is not None
+            and not layer.get('holes')):
+        try:
+            if [round(float(v), 2) for v in list(area)[:4]] == [0.19, 0.21, 0.62, 0.58]:
+                area = None
+        except Exception:
+            pass
+    clean = fx_new_layer(
+        preset,
+        color=layer.get('color'),
+        color2=layer.get('color2'),
+        intensity=layer.get('intensity'),
+        start=start,
+        end=end,
+        speed=layer.get('speed', 50),
+        name=layer.get('name'),
+        protect_faces=layer.get('protect_faces'),
+        area=area,
+        pink=layer.get('pink'),
+        holes=layer.get('holes'),
+        bg_only=layer.get('bg_only'),
+    )
+    lid = str(layer.get('id') or '').strip()
+    if lid:
+        clean['id'] = lid
+    return clean
+
+
+def fx_layer_speed(layer):
+    """0..1 speed for a layer; 0 means slow, not "unset"."""
+    try:
+        v = layer.get('speed', 50)
+        return max(0.0, min(1.0, float(50 if v is None else v) / 100.0))
+    except Exception:
+        return 0.5
+
+
+def fx_intensity(layer):
+    try:
+        return max(0.0, min(1.0, float(layer.get('intensity', 60)) / 100.0))
+    except Exception:
+        return 0.6
+
+
+def fx_area_value(layer):
+    """Normalised (x, y, w, h) sparkle glow area, or None for the whole frame."""
+    try:
+        a = layer.get('area') if isinstance(layer, dict) else None
+        if not a:
+            return None
+        x, y, w, h = (float(v) for v in list(a)[:4])
+    except Exception:
+        return None
+    w = max(0.05, min(1.0, w))
+    h = max(0.05, min(1.0, h))
+    x = max(0.0, min(1.0 - w, x))
+    y = max(0.0, min(1.0 - h, y))
+    return (x, y, w, h)
+
+
+def fx_holes_value(layer):
+    """Normalised boxes cut out of the effect so faces/clothes stay clean."""
+    out = []
+    try:
+        raw = layer.get('holes') if isinstance(layer, dict) else None
+        for item in list(raw or [])[:12]:
+            try:
+                x, y, w, h = (float(v) for v in list(item)[:4])
+            except Exception:
+                continue
+            w = max(0.02, min(1.0, w))
+            h = max(0.02, min(1.0, h))
+            x = max(0.0, min(1.0 - w, x))
+            y = max(0.0, min(1.0 - h, y))
+            if w * h >= 0.0004:
+                out.append((x, y, w, h))
+    except Exception:
+        pass
+    return out
+
+
+def fx_pink_value(layer):
+    """0..1 strength of the pink glow the stars sit in."""
+    try:
+        return max(0.0, min(1.0, float(layer.get('pink', 35)) / 100.0))
+    except Exception:
+        return 0.35
+
+
+def fx_layer_active(layer, t):
+    """True when layer covers timeline time t. t=None means media preview:
+    only whole-video layers apply there (ranges are timeline time)."""
+    try:
+        s = layer.get('start')
+        e = layer.get('end')
+        if t is None:
+            return s is None and e is None
+        if s is None and e is None:
+            return True
+        s = 0.0 if s is None else float(s)
+        e = 1e12 if e is None else float(e)
+        return s <= float(t) <= e
+    except Exception:
+        return False
+
+
+def fx_layer_range_text(layer):
+    s = layer.get('start')
+    e = layer.get('end')
+    if s is None and e is None:
+        return 'whole video'
+    s = 0.0 if s is None else float(s)
+    if e is None:
+        return 'from %s' % format_timecode_short(s)
+    return '%s-%s' % (format_timecode_short(s), format_timecode_short(float(e)))
+
+
+def _fx_enable_suffix(layer):
+    s = layer.get('start')
+    e = layer.get('end')
+    if s is None and e is None:
+        return ''
+    s = 0.0 if s is None else float(s)
+    e = 999999.0 if e is None else float(e)
+    return ":enable='between(t,%.3f,%.3f)'" % (s, e)
+
+
+def _fx_tint_filter(color, amount, maxval=255):
+    """Gentle RGB tint that preserves detail instead of flooding the frame.
+
+    Each channel is scaled around the tint colour's own luminance, so black
+    stays black and a pink tint lifts red without turning the whole picture
+    into flat pink. maxval keeps the lookup correct for 10-bit exports.
+    """
+    r, g, b = [v / 255.0 for v in fx_hex_to_rgb(color)]
+    lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    k = 0.30 * max(0.0, min(1.0, amount))
+    mv = max(255, int(maxval or 255))
+
+    def _mul(v, dev):
+        return max(0.62, min(1.32, 1.0 + dev * k))
+
+    mr = _mul(r, r - lum)
+    mg = _mul(g, g - lum)
+    mb = _mul(b, b - lum)
+    return ("lutrgb=r='min(val*%.4f,%d)':g='min(val*%.4f,%d)':b='min(val*%.4f,%d)'"
+            % (mr, mv, mg, mv, mb, mv))
+
+
+def _fx_chain_filters(layer, width, height, maxval=255):
+    """Single-chain presets. Every filter here supports FFmpeg timeline
+    ('enable'), which is what makes time-ranged effects possible."""
+    preset = layer.get('preset')
+    i = fx_intensity(layer)
+    color = layer.get('color') or '#ff69b4'
+    w = max(16, int(width or 1920))
+    h = max(16, int(height or 1080))
+    if preset == 'tint':
+        return [_fx_tint_filter(color, i, maxval)]
+    if preset == 'sepia':
+        # Identity -> sepia matrix, interpolated so Strength works.
+        pairs = (
+            (1.0, 0.393), (0.0, 0.769), (0.0, 0.189),
+            (0.0, 0.349), (1.0, 0.686), (0.0, 0.168),
+            (0.0, 0.272), (0.0, 0.534), (1.0, 0.131),
+        )
+        keys = ('rr', 'rg', 'rb', 'gr', 'gg', 'gb', 'br', 'bg', 'bb')
+        vals = [ident + (target - ident) * i for ident, target in pairs]
+        return ['colorchannelmixer=' + ':'.join('%s=%.4f' % (k, v) for k, v in zip(keys, vals))]
+    if preset == 'bw':
+        lr, lg, lb = 0.2126, 0.7152, 0.0722
+        pairs = (
+            (1.0, lr), (0.0, lg), (0.0, lb),
+            (0.0, lr), (1.0, lg), (0.0, lb),
+            (0.0, lr), (0.0, lg), (1.0, lb),
+        )
+        keys = ('rr', 'rg', 'rb', 'gr', 'gg', 'gb', 'br', 'bg', 'bb')
+        vals = [ident + (target - ident) * i for ident, target in pairs]
+        return ['colorchannelmixer=' + ':'.join('%s=%.4f' % (k, v) for k, v in zip(keys, vals))]
+    if preset == 'vignette':
+        angle = math.pi / max(3.2, (7.0 - 3.0 * i))
+        return ['vignette=angle=%.4f' % angle]
+    if preset == 'grain':
+        return ['noise=c0s=%d:c0f=t+u' % max(4, min(100, int(8 + 42 * i)))]
+    if preset == 'blur':
+        return ['gblur=sigma=%.2f:steps=2' % (0.8 + 10.0 * i)]
+    if preset == 'pixelate':
+        block = max(4, int(min(w, h) * (0.004 + 0.020 * i)))
+        return ['pixelize=w=%d:h=%d:mode=avg' % (block, block)]
+    if preset == 'sharpen':
+        return ['unsharp=5:5:%.2f:5:5:0' % (0.3 + 1.6 * i)]
+    if preset == 'vhs':
+        shift = max(1, int(round(1 + 4 * i)))
+        return [
+            'chromashift=crh=%d:cbh=-%d:edge=smear' % (shift, shift),
+            'noise=c0s=%d:c0f=t' % max(3, min(60, int(6 + 16 * i))),
+            'eq=saturation=%.2f:contrast=1.03' % (1.05 + 0.18 * i),
+        ]
+    if preset == 'border':
+        thick = max(2, int(min(w, h) * (0.006 + 0.018 * i)))
+        alpha = 0.55 + 0.40 * i
+        return ['drawbox=x=0:y=0:w=iw:h=ih:color=%s@%.2f:t=%d' % (color, alpha, thick)]
+    if preset == 'letterbox':
+        bar = max(4, int(h * (0.045 + 0.075 * i)))
+        return [
+            'drawbox=x=0:y=0:w=iw:h=%d:color=black:t=fill' % bar,
+            'drawbox=x=0:y=ih-%d:w=iw:h=%d:color=black:t=fill' % (bar, bar),
+        ]
+    return []
+
+
+# =============================================================================
+# R93 - FACE-AWARE SPARKLE
+#   The starfield used to screen a full-frame noise mask and a per-frame
+#   twinkle multiply over everything, so stars sat on faces and the "twinkle"
+#   read as TV static. Faces are now detected (OpenCV's bundled Haar cascades,
+#   sampled off the source), tracked, and turned into a feathered keep-out mask
+#   inside the graph, and the animation is a set of streaks that actually
+#   travel across the frame.
+# =============================================================================
+
+import threading
+
+_FACE_CASCADES = {}
+_FACE_TRACK_CACHE = {}
+_FACE_TRACK_ORDER = []
+_FACE_LOCK = threading.Lock()
+_FACE_TRACK_VER = 5
+_FACE_SCAN_FPS = 4.0
+_FACE_SCAN_WIDTH = 480
+_FACE_MAX_SEGMENTS = 120
+
+
+_FEP_ADDON_SITE_PACKAGES = os.path.join(os.path.expanduser('~'), '.fastencode_pro', 'site-packages')
+try:
+    if os.path.isdir(_FEP_ADDON_SITE_PACKAGES) and _FEP_ADDON_SITE_PACKAGES not in sys.path:
+        sys.path.insert(0, _FEP_ADDON_SITE_PACKAGES)
+except Exception:
+    pass
+
+
+def _fep_find_pip_cmd(packages):
+    """Return a pip install command matching this Python version (dev & frozen EXE)."""
+    import shutil
+    py_ver = f'-{sys.version_info[0]}.{sys.version_info[1]}'
+    if not getattr(sys, 'frozen', False):
+        return [sys.executable, '-m', 'pip', 'install', '--upgrade'] + list(packages), None
+    os.makedirs(_FEP_ADDON_SITE_PACKAGES, exist_ok=True)
+    # Match exact minor Python ABI first on Windows py launcher (e.g. py -3.12)
+    py_launcher = shutil.which('py')
+    if py_launcher:
+        try:
+            chk = subprocess.run([py_launcher, py_ver, '-c', 'pass'], capture_output=True, timeout=5)
+            if chk.returncode == 0:
+                return [py_launcher, py_ver, '-m', 'pip', 'install', '--upgrade',
+                        '--target', _FEP_ADDON_SITE_PACKAGES] + list(packages), _FEP_ADDON_SITE_PACKAGES
+        except Exception:
+            pass
+    for exe in ('python', 'python3'):
+        found = shutil.which(exe)
+        if found:
+            return [found, '-m', 'pip', 'install', '--upgrade',
+                    '--target', _FEP_ADDON_SITE_PACKAGES] + list(packages), _FEP_ADDON_SITE_PACKAGES
+    if py_launcher:
+        return [py_launcher, '-3', '-m', 'pip', 'install', '--upgrade',
+                '--target', _FEP_ADDON_SITE_PACKAGES] + list(packages), _FEP_ADDON_SITE_PACKAGES
+    return None, _FEP_ADDON_SITE_PACKAGES
+
+
+def _fep_install_opencv_headless(parent=None, on_done=None):
+    """One-click installer for opencv-python-headless (works in Python & frozen EXE w/ system Python)."""
+    cmd, target_dir = _fep_find_pip_cmd(['opencv-python-headless'])
+    if cmd is None:
+        QMessageBox.information(
+            parent,
+            'Install Face Detection (OpenCV)',
+            'No Python interpreter was found to download opencv-python-headless automatically '
+            'into this standalone EXE.\n\n'
+            'Install Python 3 from python.org (or use a build with OpenCV bundled) and click '
+            'this button again to install into:\n' + str(target_dir)
+        )
+        if callable(on_done):
+            on_done(False, 'Python interpreter not found')
+        return
+
+    prog = QProgressDialog('Installing opencv-python-headless for FX Face Detection...', None, 0, 0, parent)
+    prog.setWindowTitle('Installing Face Detection')
+    prog.setWindowModality(Qt.WindowModality.WindowModal)
+    prog.setMinimumDuration(0)
+    prog.show()
+
+    class _InstallWorker(QThread):
+        finished_sig = pyqtSignal(bool, str)
+        def run(self):
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+                if proc.returncode == 0:
+                    self.finished_sig.emit(True, 'Installed successfully.')
+                else:
+                    msg = (proc.stderr or proc.stdout or 'pip failed').strip()[-400:]
+                    self.finished_sig.emit(False, msg)
+            except Exception as e:
+                self.finished_sig.emit(False, str(e))
+
+    worker = _InstallWorker(parent)
+    if parent is not None:
+        parent._opencv_install_worker = worker
+
+    def _on_finished(ok, msg):
+        try:
+            prog.close()
+        except Exception:
+            pass
+        if ok:
+            try:
+                import importlib
+                # Clear any partially loaded cv2 entries so re-importing does not trigger
+                # OpenCV's "recursion is detected during loading of cv2 binary extensions".
+                for _m in list(sys.modules.keys()):
+                    if _m == 'cv2' or _m.startswith('cv2.'):
+                        sys.modules.pop(_m, None)
+                if target_dir and os.path.isdir(target_dir):
+                    while target_dir in sys.path:
+                        sys.path.remove(target_dir)
+                    sys.path.insert(0, target_dir)
+                importlib.invalidate_caches()
+                _FACE_CASCADES['list'] = None
+                ready = fx_face_available()
+            except Exception:
+                ready = False
+            if ready:
+                QMessageBox.information(
+                    parent,
+                    'Face Detection Ready',
+                    'opencv-python-headless installed and loaded successfully.\n'
+                    'Face protection is now active in FX Studio!'
+                )
+            else:
+                _err = str(_FACE_CASCADES.get('last_error') or '').strip()
+                if _err:
+                    QMessageBox.warning(
+                        parent,
+                        'OpenCV Installed But Could Not Load',
+                        'opencv-python-headless finished installing, but FastEncode Pro '
+                        'could not load it:\n\n' + _err +
+                        '\n\nIf this is a standalone EXE, the Python version used by pip '
+                        'may not match the EXE build version ('
+                        f'{sys.version_info[0]}.{sys.version_info[1]}). '
+                        'Bundling opencv-python-headless inside the EXE build avoids this.'
+                    )
+                else:
+                    QMessageBox.information(
+                        parent,
+                        'Installed — Restart Recommended',
+                        'opencv-python-headless finished installing.\n'
+                        'Please restart FastEncode Pro to activate face detection.'
+                    )
+            if callable(on_done):
+                on_done(True, msg)
+        else:
+            QMessageBox.warning(
+                parent,
+                'Install Failed',
+                'Could not install opencv-python-headless:\n\n' + str(msg)
+            )
+            if callable(on_done):
+                on_done(False, msg)
+
+    worker.finished_sig.connect(_on_finished)
+    worker.start()
+
+
+def _fx_face_cascades():
+    """OpenCV's bundled Haar cascades (frontal + profile), loaded once."""
+    cached = _FACE_CASCADES.get('list')
+    if cached is not None:
+        return cached
+    out = []
+    _FACE_CASCADES['last_error'] = ''
+    try:
+        import cv2
+        base = str(getattr(getattr(cv2, 'data', None), 'haarcascades', '') or '')
+        for fname in ('haarcascade_frontalface_default.xml',
+                      'haarcascade_frontalface_alt2.xml',
+                      'haarcascade_profileface.xml'):
+            path = os.path.join(base, fname)
+            if not base or not os.path.exists(path):
+                continue
+            try:
+                cas = cv2.CascadeClassifier(path)
+                if not cas.empty():
+                    out.append(cas)
+            except Exception as _ce:
+                _FACE_CASCADES['last_error'] = f'Cascade load failed ({fname}): {_ce}'
+                continue
+        if not out and not _FACE_CASCADES['last_error']:
+            _FACE_CASCADES['last_error'] = f'cv2 imported from {getattr(cv2, "__file__", "?")} but no Haar XML cascades were found at: {base!r}'
+    except Exception as _e:
+        _FACE_CASCADES['last_error'] = f'{type(_e).__name__}: {_e}'
+        out = []
+    _FACE_CASCADES['list'] = out
+    return out
+
+
+def fx_face_available():
+    """True when a real face detector is installed (opencv-python)."""
+    return bool(_fx_face_cascades())
+
+
+def _fx_iou(a, b):
+    """Overlap of two (x, y, w, h) boxes given as fractions."""
+    try:
+        ax, ay, aw, ah = a
+        bx, by, bw, bh = b
+        x0 = max(ax, bx)
+        y0 = max(ay, by)
+        x1 = min(ax + aw, bx + bw)
+        y1 = min(ay + ah, by + bh)
+        if x1 <= x0 or y1 <= y0:
+            return 0.0
+        inter = (x1 - x0) * (y1 - y0)
+        union = aw * ah + bw * bh - inter
+        return float(inter / union) if union > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _fx_face_merge(boxes, dup=0.45):
+    """Drop duplicate detections (three cascades see the same face)."""
+    out = []
+    for box in sorted(boxes or [], key=lambda b: -(b[2] * b[3])):
+        if any(_fx_iou(box, kept) > dup for kept in out):
+            continue
+        out.append(box)
+    return out
+
+
+def fx_face_detect_rgb(rgb):
+    """Faces in one RGB frame as fractional (x, y, w, h) boxes.
+
+    Haar frontal cascades lose a face as soon as the head tilts (a 15 degree
+    roll takes the hit rate to zero in practice), which is how stars end up on
+    someone's face. The upright pass runs first; only a frame that finds
+    nothing pays for relaxed settings and for rotated copies, whose boxes are
+    mapped back into the upright frame. Those fallback detections must also
+    look like skin, so a busy background cannot invent a face and blank the
+    whole starfield.
+    """
+    try:
+        cvs = _fx_face_cascades()
+        if not cvs or rgb is None or getattr(rgb, 'ndim', 0) != 3:
+            return []
+        import cv2
+        import numpy as np
+        h, w = int(rgb.shape[0]), int(rgb.shape[1])
+        if w < 32 or h < 24:
+            return []
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        try:
+            gray = cv2.equalizeHist(gray)
+        except Exception:
+            pass
+        found = []
+        skin = [None]
+
+        def _skin_fraction(frac):
+            if skin[0] is None:
+                ycc = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb)
+                skin[0] = ((ycc[:, :, 1] >= 133) & (ycc[:, :, 1] <= 173)
+                           & (ycc[:, :, 2] >= 77) & (ycc[:, :, 2] <= 127))
+            x0 = max(0, int(frac[0] * w))
+            y0 = max(0, int(frac[1] * h))
+            x1 = min(w, int((frac[0] + frac[2]) * w))
+            y1 = min(h, int((frac[1] + frac[3]) * h))
+            if x1 <= x0 or y1 <= y0:
+                return 0.0
+            return float(skin[0][y0:y1, x0:x1].mean())
+
+        def _accept(frac, gated):
+            if frac[2] <= 0.01 or frac[3] <= 0.01:
+                return
+            if gated and _skin_fraction(frac) < 0.12:
+                return
+            found.append(frac)
+
+        def _scan(img, neighbors, factor, min_frac=0.055, inv=None,
+                  gated=False):
+            for cas in cvs:
+                try:
+                    side = max(16, int(round(w * min_frac)))
+                    det = cas.detectMultiScale(img, scaleFactor=factor,
+                                               minNeighbors=neighbors,
+                                               minSize=(side, side))
+                except Exception:
+                    continue
+                for (x, y, bw, bh) in det:
+                    if inv is None:
+                        _accept((x / float(w), y / float(h),
+                                 bw / float(w), bh / float(h)), gated)
+                        continue
+                    pts = np.array([[x, y], [x + bw, y], [x, y + bh],
+                                    [x + bw, y + bh]], np.float32)
+                    pts = np.hstack([pts, np.ones((4, 1), np.float32)])
+                    mapped = pts.dot(inv.T)
+                    bx0, by0 = float(mapped[:, 0].min()), float(mapped[:, 1].min())
+                    bx1, by1 = float(mapped[:, 0].max()), float(mapped[:, 1].max())
+                    _accept((max(0.0, bx0 / w), max(0.0, by0 / h),
+                             min(1.0, (bx1 - bx0) / w),
+                             min(1.0, (by1 - by0) / h)), gated)
+
+        _scan(gray, 6, 1.12)
+        if not found:
+            # Softer thresholds for dim, small or slightly soft faces. The
+            # scale step matters more than minNeighbors here: a face that
+            # falls between two windows of the strict ladder never scores.
+            _scan(gray, 4, 1.06, 0.035, gated=True)
+        if not found:
+            center = (w / 2.0, h / 2.0)
+            for angle in (15, -15, 30, -30):
+                try:
+                    mat = cv2.getRotationMatrix2D(center, angle, 1.0)
+                    rot = cv2.warpAffine(gray, mat, (w, h))
+                    _scan(rot, 4, 1.08, 0.045,
+                          cv2.invertAffineTransform(mat), gated=True)
+                except Exception:
+                    continue
+                if found:
+                    break
+        return _fx_face_merge(found)
+    except Exception:
+        return []
+
+
+def fx_face_cache_key(path, start=0.0, span=0.0):
+    try:
+        st = os.stat(path)
+        size, mtime = int(st.st_size), int(st.st_mtime)
+    except Exception:
+        size, mtime = 0, 0
+    return (os.path.abspath(str(path)), size, mtime,
+            round(float(start or 0.0), 2), round(float(span or 0.0), 2),
+            _FACE_TRACK_VER)
+
+
+def fx_face_scan(path, start=0.0, span=0.0, sample_fps=None, width=None,
+                 detector=None):
+    """Sample a source with FFmpeg and detect faces on each sampled frame.
+
+    One decoder process feeds small raw frames straight to the detector, so a
+    minute of 4K footage costs a couple of seconds. Returns
+    ([(source_time, [boxes])], status_text).
+    """
+    try:
+        import numpy as np
+    except Exception:
+        return [], 'numpy missing'
+    path = str(path or '')
+    if not path or not os.path.exists(path):
+        return [], 'file missing'
+    try:
+        # The decoder autorotates, so the scan has to use the decoded size:
+        # with the coded size a portrait phone clip would be squashed flat and
+        # no face would ever be found.
+        size = probe_display_size(path) or probe_video_size(path)
+    except Exception:
+        size = None
+    if not size:
+        return [], 'size unknown'
+    try:
+        src_w, src_h = int(size[0]), int(size[1])
+    except Exception:
+        return [], 'size unknown'
+    if src_w <= 0 or src_h <= 0:
+        return [], 'size unknown'
+    fps_s = float(sample_fps or _FACE_SCAN_FPS)
+    fps_s = max(0.5, min(12.0, fps_s))
+    total = float(span or 0.0)
+    if total <= 0:
+        try:
+            total = float(probe_duration_seconds(path) or 0.0)
+        except Exception:
+            total = 0.0
+    start = max(0.0, float(start or 0.0))
+    if total > 0:
+        total = max(0.05, min(total, 24 * 3600.0))
+    sw = int(max(96, min(int(width or _FACE_SCAN_WIDTH), src_w)))
+    sh = int(max(54, round(sw * src_h / float(src_w))))
+    sh -= sh % 2
+
+    def _run_face_pipe(use_cuda):
+        cmd = ['ffmpeg', '-v', 'error', '-nostdin']
+        if use_cuda:
+            cmd += ['-hwaccel', 'cuda']
+        if start > 0.01:
+            cmd += ['-ss', '%.3f' % start]
+        cmd += ['-i', path]
+        if total > 0:
+            cmd += ['-t', '%.3f' % total]
+        cmd += ['-an', '-sn', '-vf',
+                'fps=%.4f,scale=%d:%d:flags=bilinear' % (fps_s, sw, sh),
+                '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']
+        p = None
+        out_samples = []
+        try:
+            p = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            frame_bytes = sw * sh * 3
+            idx = 0
+            while True:
+                buf = p.stdout.read(frame_bytes)
+                if not buf or len(buf) < frame_bytes:
+                    break
+                frame = np.frombuffer(buf, dtype=np.uint8).reshape((sh, sw, 3))
+                out_samples.append((start + idx / fps_s,
+                                    (detector or fx_face_detect_rgb)(frame)))
+                idx += 1
+                if idx > 500000:
+                    break
+        except Exception:
+            pass
+        finally:
+            if p is not None:
+                try:
+                    if p.stdout:
+                        p.stdout.close()
+                except Exception:
+                    pass
+                try:
+                    p.terminate()
+                    p.wait(timeout=5)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+        return out_samples
+
+    samples = _run_face_pipe(True)
+    if not samples:
+        samples = _run_face_pipe(False)
+    if not samples:
+        return [], 'no frames'
+    hits = sum(1 for _, b in samples if b)
+    return samples, '%d/%d frames with faces' % (hits, len(samples))
+
+
+def fx_skin_boxes_rgb(frame, max_boxes=2):
+    """Fallback protection: a head-shaped skin blob in the upper frame.
+
+    Haar needs contrast, so a dark, backlit or very soft shot can return
+    nothing while a face fills a third of the picture. A skin-tone blob of
+    plausible face size is a crude but far better hole than no hole at
+    all; it is only consulted when no face was detected anywhere.
+    """
+    try:
+        import numpy as np
+        import cv2
+    except Exception:
+        return []
+    try:
+        h, w = frame.shape[:2]
+        if h < 8 or w < 8:
+            return []
+        ycc = cv2.cvtColor(frame, cv2.COLOR_RGB2YCrCb)
+        yy = ycc[:, :, 0].astype(np.int16)
+        cr = ycc[:, :, 1].astype(np.int16)
+        cb = ycc[:, :, 2].astype(np.int16)
+        mask = ((cr >= 133) & (cr <= 173) & (cb >= 77) & (cb <= 127)
+                & (yy >= 35)).astype(np.uint8) * 255
+        k = max(3, int(round(min(w, h) * 0.02)) | 1)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        found, _hier = cv2.findContours(
+            mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    except Exception:
+        return []
+    boxes = []
+    for contour in found or []:
+        x, y, bw, bh = cv2.boundingRect(contour)
+        if bw < 4 or bh < 4:
+            continue
+        area = (bw * bh) / float(w * h)
+        # A face is 1-22% of the frame, taller than it is wide, and a head
+        # does not sit in the bottom fifth (that is usually a hand or a
+        # wooden surface).
+        if area < 0.012 or area > 0.22 or bh < bw * 0.85:
+            continue
+        if (y + bh * 0.5) / float(h) > 0.82:
+            continue
+        frac = float(mask[y:y + bh, x:x + bw].astype(np.float32).mean()) / 255.0
+        if frac < 0.45:
+            continue
+        # A wall, a wooden desk or sand can be exactly this colour. A real
+        # head has eyes, nose and mouth edges, so its Laplacian variance is
+        # an order of magnitude above a smooth gradient (measured ~48 vs <1).
+        try:
+            _crop = frame[max(0, y):y + bh, max(0, x):x + bw]
+            _gray = cv2.cvtColor(_crop, cv2.COLOR_RGB2GRAY)
+            _gh = max(24, min(96, int(round(bh))))
+            _gw = max(24, min(96, int(round(bw))))
+            _gray = cv2.resize(_gray, (_gw, _gh), interpolation=cv2.INTER_AREA)
+            if float(cv2.Laplacian(_gray, cv2.CV_32F).var()) < 4.0:
+                continue
+        except Exception:
+            pass
+        boxes.append((x / float(w), y / float(h),
+                      bw / float(w), bh / float(h)))
+    boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
+    return boxes[:max_boxes]
+
+
+def _fx_face_pad(box, pad_x=0.18, pad_y=0.24, cap_x=0.06, cap_y=0.09):
+    """Grow a face box a little, but never by more than a fixed slice of frame.
+
+    Proportional padding alone turns a close-up into half the picture, which
+    would erase most of the starfield; the cap keeps a big face from swallowing
+    the frame while still covering hair and chin on a normal talking head.
+    """
+    try:
+        x, y, w, h = [float(v) for v in box]
+    except Exception:
+        return (0.0, 0.0, 0.1, 0.1)
+    px = min(max(0.0, w) * pad_x, cap_x)
+    py = min(max(0.0, h) * pad_y, cap_y)
+    nx = max(0.0, x - px)
+    ny = max(0.0, y - py)
+    nw = min(1.0 - nx, w + 2 * px)
+    nh = min(1.0 - ny, h + 2 * py)
+    return (nx, ny, max(0.02, nw), max(0.02, nh))
+
+
+def _fx_person_box(box):
+    """Grow a face box into the head-and-shoulders a star should never hit.
+
+    A face-only mask leaves the twinkle on hair, ears, neck and shirt, which
+    is still "stars on the person". The growth is proportional and clamped
+    to the frame, so a close-up simply clears almost everything.
+    """
+    try:
+        x, y, w, h = [float(v) for v in box]
+    except Exception:
+        return box
+    nw = min(1.0, max(0.02, w) * 1.45)
+    nh = min(1.0, max(0.02, h) * 1.7)
+    nx = (x + w / 2.0) - nw / 2.0
+    ny = y - max(0.02, h) * 0.08
+    # Never swallow the whole frame: the point is still a twinkle in the
+    # background, so a close-up keeps a margin of it.
+    if nw * nh > 0.45:
+        k = (0.45 / (nw * nh)) ** 0.5
+        cx = nx + nw / 2.0
+        cy = ny + nh / 2.0
+        nw = max(0.02, nw * k)
+        nh = max(0.02, nh * k)
+        nx = cx - nw / 2.0
+        ny = cy - nh / 2.0
+    nx = max(0.0, min(1.0 - nw, nx))
+    ny = max(0.0, min(1.0 - nh, ny))
+    return (nx, ny, nw, nh)
+
+
+def _fx_face_union(a, b):
+    x0 = min(a[0], b[0])
+    y0 = min(a[1], b[1])
+    x1 = max(a[0] + a[2], b[0] + b[2])
+    y1 = max(a[1] + a[3], b[1] + b[3])
+    return (x0, y0, max(0.02, x1 - x0), max(0.02, y1 - y0))
+
+
+def _fx_face_cap(segments, limit=None):
+    """Merge the closest segments until the graph has a sane filter count.
+
+    Merging only happens while the union stays close in size to the faces it
+    covers; otherwise the shorter segment is dropped. Without that guard a
+    long timeline collapses into a few boxes covering most of the frame and the
+    starfield disappears everywhere.
+    """
+    limit = max(4, int(limit or _FACE_MAX_SEGMENTS))
+    segs = [list(s) for s in (segments or []) if s]
+    segs.sort(key=lambda s: s[0])
+    while len(segs) > limit:
+        best_i, best_gap = 0, None
+        for i in range(len(segs) - 1):
+            gap = max(0.0, segs[i + 1][0] - segs[i][1])
+            if best_gap is None or gap < best_gap:
+                best_i, best_gap = i, gap
+        a, b = segs[best_i], segs[best_i + 1]
+        grown = _fx_face_union(a[2:6], b[2:6])
+        biggest = max(a[2] * a[3], b[2] * b[3])
+        area = grown[2] * grown[3]
+        # Never drop a stretch of video (that puts stars back on faces), but
+        # never let a merge cover more than a close-up's worth of frame
+        # either. Shrinking the union keeps both ends roughly covered.
+        ceiling = min(0.32, biggest * 1.5)
+        if area > ceiling:
+            k = (ceiling / area) ** 0.5
+            cxm = grown[0] + grown[2] / 2.0
+            cym = grown[1] + grown[3] / 2.0
+            w = grown[2] * k
+            h = grown[3] * k
+            grown = (max(0.0, min(1.0 - w, cxm - w / 2.0)),
+                     max(0.0, min(1.0 - h, cym - h / 2.0)), w, h)
+        segs[best_i] = [min(a[0], b[0]), max(a[1], b[1]),
+                        grown[0], grown[1], grown[2], grown[3]]
+        del segs[best_i + 1]
+    return [tuple(s) for s in segs]
+
+
+def fx_face_segments(samples, sample_fps=4.0, pad_x=0.18, pad_y=0.24,
+                     limit=None):
+    """Track detections into padded keep-out segments.
+
+    Boxes are followed across samples so two people never swap boxes, brief
+    detection gaps are bridged instead of blinking the mask off, and each
+    segment is the union of what that face covered while it lasted. That union
+    is what makes a stepped mask safe: a moving face is still inside the box.
+    """
+    try:
+        step = 1.0 / max(0.5, float(sample_fps or 4.0))
+    except Exception:
+        step = 0.25
+    tracks = []
+    for t, boxes in (samples or []):
+        matched = set()
+        for box in (boxes or []):
+            best, best_iou = None, 0.0
+            for tr in tracks:
+                if id(tr) in matched:
+                    continue
+                if t - tr['last'] > max(0.9, step * 4):
+                    continue
+                score = _fx_iou(tr['last_box'], box)
+                if score > best_iou:
+                    best, best_iou = tr, score
+            if best is not None and best_iou >= 0.12:
+                best['items'].append((t, box))
+                best['last'] = t
+                best['last_box'] = box
+                matched.add(id(best))
+            else:
+                tr = {'items': [(t, box)], 'last': t, 'last_box': box}
+                tracks.append(tr)
+                matched.add(id(tr))
+    segs = []
+    for tr in tracks:
+        items = tr['items']
+        if len(items) < 2 and len(samples or []) > 3:
+            continue  # a one-frame blip is usually noise, not a face
+        cur = None
+        for (t, box) in items:
+            box = _fx_person_box(_fx_face_pad(box, pad_x, pad_y))
+            if cur is not None:
+                grown = _fx_face_union(cur[2], box)
+                area0 = max(0.0001, cur[2][2] * cur[2][3])
+                area1 = grown[2] * grown[3]
+                # Close the segment on a timer or when the union starts
+                # ballooning: a moving face must not turn into one giant box
+                # covering half the frame for the whole clip.
+                if (t - cur[0]) > max(0.8, step * 4) or area1 > area0 * 1.55:
+                    segs.append(cur)
+                    cur = [t, t, box]
+                else:
+                    cur[1] = t
+                    cur[2] = grown
+            else:
+                cur = [t, t, box]
+        if cur is not None:
+            segs.append(cur)
+    out = []
+    for t0, t1, box in segs:
+        out.append((max(0.0, t0 - step * 0.5), t1 + step * 0.5,
+                    box[0], box[1], box[2], box[3]))
+    return _fx_face_cap(out, limit)
+
+
+def probe_display_size(path):
+    """Frame size ffmpeg actually decodes: phone clips are coded landscape
+    with a rotation matrix, and every filter downstream sees the upright
+    frame. Using the coded size would letterbox a portrait clip the wrong way
+    and drop the mask beside the face."""
+    try:
+        res = subprocess.run(
+            ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+             '-show_entries', 'stream=width,height:stream_side_data=rotation',
+             '-of', 'json', path],
+            capture_output=True, text=True, timeout=20,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        info = json.loads(res.stdout or '{}')
+        st = (info.get('streams') or [{}])[0]
+        w, h = int(st.get('width') or 0), int(st.get('height') or 0)
+        rot = 0.0
+        for sd in (st.get('side_data_list') or []):
+            try:
+                rot = float(sd.get('rotation') or 0.0)
+            except Exception:
+                continue
+        if abs(rot) % 180.0 >= 45.0:
+            w, h = h, w
+        return (w, h) if w > 0 and h > 0 else None
+    except Exception:
+        return None
+
+
+def probe_stream_rotation(path):
+    """Return stream displaymatrix rotation in degrees (e.g. 90, -90, 180) or 0.0."""
+    try:
+        res = subprocess.run(
+            ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+             '-show_entries', 'stream_side_data=rotation',
+             '-of', 'json', path],
+            capture_output=True, text=True, timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        info = json.loads(res.stdout or '{}')
+        st = (info.get('streams') or [{}])[0]
+        for sd in (st.get('side_data_list') or []):
+            try:
+                rot = float(sd.get('rotation') or 0.0)
+                if abs(rot) % 360.0 >= 1.0:
+                    return rot
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return 0.0
+
+
+def frame_size_after_geometry(path, crop=None, rotation=0.0):
+    """Size of the frame after display autorotation plus optional crop/rotate.
+
+    This is the size the scaler receives in the render graph. Comparing the
+    coded stream size against the export canvas makes a portrait phone clip
+    look native when it is not, so Add/Export and FX layers use the upright
+    size instead.
+    """
+    size = probe_display_size(path) or probe_video_size(path)
+    if not size:
+        return None
+    w, h = int(size[0]), int(size[1])
+    try:
+        if crop and len(crop) >= 4:
+            cw, ch = int(crop[2]), int(crop[3])
+            if cw > 0 and ch > 0:
+                w, h = cw, ch
+    except Exception:
+        pass
+    try:
+        rot = abs(float(rotation or 0.0)) % 180.0
+        if 45.0 <= rot <= 135.0:
+            w, h = h, w
+    except Exception:
+        pass
+    return max(2, w), max(2, h)
+
+
+def clip_is_generated_intro(clip):
+    """True for the title cards this app inserts at 00:00.
+
+    Source Match must describe the real footage, not a generated 1920x1080
+    intro. New cards carry is_intro; projects saved before that flag are
+    still recognised by the intro output folder and filename.
+    """
+    if getattr(clip, 'is_intro', False):
+        return True
+    try:
+        path = os.path.abspath(str(getattr(clip, 'file_path', '') or ''))
+        if not path:
+            return False
+        if os.path.normcase(os.path.dirname(path)) == os.path.normcase(
+                os.path.abspath(intro_output_dir())):
+            name = os.path.basename(path).lower()
+            return name.startswith('intro_') and name.endswith('.mp4')
+    except Exception:
+        pass
+    return False
+
+
+def primary_source_clip(clips):
+    """Clip whose frame Source Match should follow.
+
+    This is the first real video on the timeline. Generated intro/title cards
+    are skipped: they are usually landscape 1920x1080 even in a vertical
+    project, and following one gave the video a landscape canvas with black
+    side bars. If every clip is an intro, fall back to the first clip.
+    """
+    valid = [c for c in (clips or []) if c is not None]
+    if not valid:
+        return None
+    real = [c for c in valid if not clip_is_generated_intro(c)]
+    pool = real or valid
+    return min(pool, key=lambda c: float(getattr(c, 'start_time', 0) or 0))
+
+
+def fx_face_layers(layers):
+    """Sparkle layers that asked to stay off faces."""
+    out = []
+    for layer in (layers or []):
+        if (not isinstance(layer, dict)
+                or layer.get('preset') not in ('sparkle', 'shooting')):
+            continue
+        if not layer.get('protect_faces', True):
+            continue
+        out.append(layer)
+    return out
+
+
+def fx_face_tracks_for_export(layers, clips, log=None, canvas_w=1920,
+                              canvas_h=1080):
+    """Face segments for a whole timeline, keyed by layer id.
+
+    Module level on purpose: the export runs in TimelineRenderingEngine, which
+    is not the window and has no access to its methods. A `self.` call here
+    let every export run with an empty mask while the log said nothing a user
+    would read.
+    """
+    wanted = fx_face_layers(layers)
+    if not wanted:
+        return {}
+    if not fx_face_available():
+        if log:
+            log('Face protection off: opencv-python is not installed '
+                '(pip install opencv-python-headless).')
+        return {}
+    merged = []
+    if log:
+        log('Face protection: checking %d clip(s) for faces...'
+            % len(clips or []))
+    for clip in (clips or []):
+        try:
+            length = float(clip.get_trimmed_duration() or 0)
+            if length <= 0.05:
+                continue
+            segs, status = fx_face_track(clip.file_path,
+                                         float(clip.in_point), length)
+            if log:
+                log('Face protection: %s (%s)'
+                    % (status, os.path.basename(clip.file_path)))
+            mapped = fx_face_canvas_map(
+                segs,
+                probe_display_size(clip.file_path)
+                or probe_video_size(clip.file_path)
+                or (canvas_w, canvas_h),
+                (canvas_w, canvas_h), getattr(clip, 'crop', None),
+                getattr(clip, 'rotation', 0.0))
+            merged.extend(fx_face_tracks_shift(
+                mapped, float(clip.start_time) - float(clip.in_point)))
+        except Exception as exc:
+            if log:
+                log('Face protection skipped for one clip: %s' % exc)
+    if not merged:
+        if log:
+            log('Face protection: no faces found in this video - the sparkle '
+                'can play over people at some angles.')
+        return {}
+    merged = _fx_face_cap(merged, 150)
+    return {str(l.get('id')): merged for l in wanted}
+
+
+def fx_face_track(path, start=0.0, span=0.0, sample_fps=None, width=None):
+    """Cached face track for one source span: (segments, status).
+
+    Segment times are source time. Callers shift them into canvas time for the
+    export (clip start) or timeline/EDL time for the preview.
+    """
+    key = fx_face_cache_key(path, start, span)
+    with _FACE_LOCK:
+        hit = _FACE_TRACK_CACHE.get(key)
+    if hit is not None:
+        return hit
+    if not fx_face_available():
+        result = ([], 'OpenCV not installed - face protection off')
+        with _FACE_LOCK:
+            _FACE_TRACK_CACHE[key] = result
+        return result
+    samples, status = fx_face_scan(path, start, span, sample_fps, width)
+    # 480 px wide is fast but too coarse for a small face in a wide or 4K
+    # frame: an 11%-of-width face is invisible there and the mask silently
+    # never appears. If the cheap pass found nothing at all, look again at
+    # a sharper sample before deciding there is no face in the clip.
+    if width is None and not any(boxes for _t, boxes in (samples or [])):
+        try:
+            _src_w = int((probe_display_size(path)
+                          or probe_video_size(path) or (960, 540))[0])
+        except Exception:
+            _src_w = 960
+        try:
+            _span_len = float(span or 0) or float(
+                probe_duration_seconds(path) or 0)
+        except Exception:
+            _span_len = 0.0
+        # A 1920 px pass over a long, face-free clip would spend minutes of
+        # CPU for nothing; 960 still reaches a face in HD footage.
+        for sharp in ((960, 1920) if _span_len <= 180.0 else (960,)):
+            sharp = min(sharp, max(0, _src_w))
+            if sharp <= int(_FACE_SCAN_WIDTH):
+                continue
+            samples2, status2 = fx_face_scan(
+                path, start, span,
+                max(1.0, float(sample_fps or _FACE_SCAN_FPS) / 2.0), sharp)
+            if any(boxes for _t, boxes in (samples2 or [])):
+                samples, status = samples2, status2
+                break
+    if width is None and not any(boxes for _t, boxes in (samples or [])) and _span_len <= 180.0:
+        try:
+            samples3, _st3 = fx_face_scan(
+                path, start, span,
+                max(1.0, float(sample_fps or _FACE_SCAN_FPS) / 2.0),
+                480, detector=fx_skin_boxes_rgb)
+        except Exception:
+            samples3 = []
+        if any(boxes for _t, boxes in (samples3 or [])):
+            samples = samples3
+            status = 'skin-tone fallback mask (no face confirmed)'
+    try:
+        segs = fx_face_segments(samples, sample_fps or _FACE_SCAN_FPS)
+    except Exception:
+        segs = []
+    # Cover the whole requested span: the detector samples at 4 fps, so its
+    # first and last samples sit inside the clip and a short un-detected tail
+    # would flash stars on the face at every cut.
+    try:
+        if segs:
+            segs[0] = (float(start), segs[0][1], segs[0][2], segs[0][3],
+                       segs[0][4], segs[0][5])
+            if span and float(span) > 0.1:
+                end = float(start) + float(span)
+                if segs[-1][1] < end:
+                    segs[-1] = (segs[-1][0], end, segs[-1][2], segs[-1][3],
+                                segs[-1][4], segs[-1][5])
+    except Exception:
+        pass
+    result = (segs, status if segs else '%s - no faces tracked' % status)
+    with _FACE_LOCK:
+        _FACE_TRACK_CACHE[key] = result
+        _FACE_TRACK_ORDER.append(key)
+        while len(_FACE_TRACK_ORDER) > 24:
+            old = _FACE_TRACK_ORDER.pop(0)
+            if old != key:
+                _FACE_TRACK_CACHE.pop(old, None)
+    return result
+
+
+def fx_face_canvas_map(segments, src_size, canvas_size, crop=None,
+                       rotation=0.0):
+    """Map source-normalised face boxes onto the export canvas.
+
+    The compositor fits each clip with force_original_aspect_ratio=decrease
+    and pads it black, so a face at 30% of a 4:3 source is not at 30% of a 16:9
+    canvas. Crop/rotation are applied before that fit, so they are undone here
+    first. Wrong mapping would put the star hole next to the face.
+    """
+    try:
+        sw, sh = float(src_size[0]), float(src_size[1])
+        cw, ch = float(canvas_size[0]), float(canvas_size[1])
+    except Exception:
+        return list(segments or [])
+    if sw <= 0 or sh <= 0 or cw <= 0 or ch <= 0:
+        return list(segments or [])
+    cwid, chei = sw, sh
+    cx = cy = 0.0
+    if crop and len(crop) >= 4:
+        try:
+            cx, cy = float(crop[0]), float(crop[1])
+            if float(crop[2]) > 0 and float(crop[3]) > 0:
+                cwid, chei = float(crop[2]), float(crop[3])
+        except Exception:
+            cx = cy = 0.0
+            cwid, chei = sw, sh
+    try:
+        rot = abs(float(rotation or 0.0)) % 360.0
+    except Exception:
+        rot = 0.0
+    cw_rot = min(abs(rot - 90.0), abs(rot - 270.0)) <= 45.0
+    gw, gh = (chei, cwid) if cw_rot else (cwid, chei)
+    if gw <= 0 or gh <= 0:
+        return list(segments or [])
+    scale = min(cw / gw, ch / gh)
+    ox = (cw - gw * scale) / 2.0
+    oy = (ch - gh * scale) / 2.0
+    out = []
+    for seg in (segments or []):
+        try:
+            t0, t1, x, y, w, h = seg
+            gx = (float(x) * sw - cx) / cwid
+            gy = (float(y) * sh - cy) / chei
+            gwd = float(w) * sw / cwid
+            ghd = float(h) * sh / chei
+            if cw_rot:
+                if rot <= 135.0:
+                    # 90 deg clockwise: top-left corner lands top-right.
+                    gx, gy, gwd, ghd = 1.0 - gy - ghd, gx, ghd, gwd
+                else:
+                    # 270 deg counter-clockwise: top-left lands bottom-left.
+                    gx, gy, gwd, ghd = gy, 1.0 - gx - gwd, ghd, gwd
+            elif min(abs(rot - 180.0), 360.0 - rot) <= 45.0:
+                gx, gy = 1.0 - gx - gwd, 1.0 - gy - ghd
+            out.append((t0, t1,
+                        (ox + gx * gw * scale) / cw,
+                        (oy + gy * gh * scale) / ch,
+                        max(0.01, gwd * gw * scale / cw),
+                        max(0.01, ghd * gh * scale / ch)))
+        except Exception:
+            continue
+    return out
+
+
+def fx_face_tracks_shift(segments, offset=0.0):
+    """Move source-time segments onto the canvas/timeline clock."""
+    out = []
+    try:
+        off = float(offset or 0.0)
+    except Exception:
+        off = 0.0
+    for seg in (segments or []):
+        try:
+            t0, t1, x, y, w, h = seg
+            out.append((float(t0) + off, float(t1) + off,
+                        float(x), float(y), float(w), float(h)))
+        except Exception:
+            continue
+    return out
+
+
+def fx_media_clock(mpv, fallback=0.0):
+    """Seconds on the media clock, never a wall clock.
+
+    A paused player keeps returning the same time, so the stars and meteors
+    are guaranteed to stay on the frame under the playhead.
+    """
+    try:
+        now = getattr(mpv, 'time_pos', None)
+        if now is None:
+            now = fallback
+        return max(0.0, float(now))
+    except Exception:
+        return 0.0
+
+
+def fx_layer_seed(layer, tag=0):
+    """Stable per-layer seed so preview rebuilds do not reshuffle the stars."""
+    try:
+        base = '%s|%s|%s' % (layer.get('id') or '', layer.get('color') or '',
+                             layer.get('speed') if layer.get('speed') is not None
+                             else '')
+        h = 7
+        for ch in base:
+            h = (h * 131 + ord(ch)) & 0x7FFFFFFF
+        return (h + (int(tag) + 1) * 7919) % 2000000
+    except Exception:
+        return 424242
+
+
+def _fx_rng(seed):
+    state = [int(seed) & 0x7FFFFFFF or 1]
+
+    def nxt():
+        state[0] = (state[0] * 1103515245 + 12345) & 0x7FFFFFFF
+        return state[0] / float(0x7FFFFFFF)
+
+    return nxt
+
+
+def _fx_star_field_parts(layer, width, height, fps, duration,
+                         work_fmt='gbrp', tag=0, faces=None, streaks=True,
+                         t_off=0.0):
+    """Animated starfield: a twinkle, or a twinkle plus shooting stars.
+
+    The layer also owns the *look* of the glow: `pink` (0-100) is the
+    strength of the radial pink wash behind the stars, `area` is the
+    normalised rectangle the whole effect is confined to (None = whole
+    frame), and `holes` are normalised cut-outs where the effect must not
+    appear (faces, hands, a logo). The wash is screened in before the
+    keep-out mask, so a hole never sees stars or pink either.
+
+    Stars are four-point sprites (bright core, halo, and horizontal +
+    vertical arms), not single pixels. The whole field drifts slowly inside
+    a padded canvas while each sprite breathes on its own slow sine, so the
+    frame is always moving instead of strobing in place.
+    """
+    i = fx_intensity(layer)
+    color = fx_clean_color(layer.get('color'), '#ffd1ec')
+    speed = fx_layer_speed(layer)
+    # The shooting preset gets the same sparse-sky / long-meteor treatment as
+    # the GPU preview.  Sparkle keeps its original density exactly.
+    is_shooting = bool(streaks and layer.get('preset') == 'shooting')
+    w = max(16, int(width or 1920))
+    h = max(16, int(height or 1080))
+    # A larger low-res canvas keeps the arms thin after the upscale. On a
+    # 190px canvas one avgblur pixel became a ~30px slab at 1080p.
+    _div = 2.6 - 0.5 * i
+    # Bound the sprite canvas: a 4K export would otherwise run a multi-
+    # megapixel geq/avgblur chain for every frame.
+    _div = max(_div, w / 640.0)
+    lw = max(48, int(round(w / _div)))
+    lh = max(27, int(round(h / _div)))
+    sw = lw + max(6, int(round(lw * 0.12)))
+    sh = lh + max(4, int(round(lh * 0.12)))
+    # The canvas is padded so the crop can wander. It is big enough for the
+    # drift to read as travel (5-10% of the frame each way) instead of a
+    # two-pixel wiggle that looked static.
+    padx = max(10, int(round(w * (0.035 + 0.055 * speed))))
+    pady = max(10, int(round(h * (0.035 + 0.055 * speed))))
+    bw, bh = w + 2 * padx, h + 2 * pady
+    seed = fx_layer_seed(layer, tag)
+    # noise=alls=100 peaks at ~177, so 177/176 (the old values) left almost
+    # no full-brightness stars at all - that is why they read as faint dots.
+    # 176/175 gives a sparse field of real sprites instead.
+    thr = 176
+    faint = 175
+    # The halo is a hint of glow, not a disc: a big soft halo drowned the
+    # arms and turned every star into a white bokeh ball.
+    halo = 0.70 + 0.40 * i
+    arm = max(2, int(round(2.0 + 1.5 * i)))
+    drift = 0.20 + 0.35 * speed
+    r, g, b = [v / 255.0 for v in fx_hex_to_rgb(color)]
+    mix = 0.45
+    cr, cg, cb = [c + (1.0 - c) * mix for c in (r, g, b)]
+    parts = []
+    parts.append(
+        "color=c=0x808080:s=%dx%d:r=%g:d=%.3f,format=gray,"
+        "noise=alls=100:allf=u:all_seed=%d,format=gray,format=gbrp,"
+        "lutrgb=r='if(gt(val,%d),255,if(gt(val,%d),16,0))':"
+        "g='if(gt(val,%d),255,if(gt(val,%d),16,0))':"
+        "b='if(gt(val,%d),255,if(gt(val,%d),16,0))'[sfx%d]"
+        % (sw, sh, fps, duration, seed, thr, faint, thr, faint, thr,
+           faint, tag))
+    # The noise threshold alone is ~0.9% of pixels; every one becomes a
+    # multi-pixel sprite after scaling, which was a snowstorm. A fixed
+    # pseudo-random gate keeps roughly a third of them (same stars every
+    # frame - they drift, they do not pop in and out).
+    gate_frac = 0.025 if is_shooting else 0.07
+    parts.append(
+        "[sfx%d]geq=r='if(lt(mod(abs(sin(X*12.9898+Y*78.233)*43758.5453),1),%g),r(X,Y),0)':"
+        "g='if(lt(mod(abs(sin(X*12.9898+Y*78.233)*43758.5453),1),%g),g(X,Y),0)':"
+        "b='if(lt(mod(abs(sin(X*12.9898+Y*78.233)*43758.5453),1),%g),b(X,Y),0)'[sfxg%d]"
+        % (tag, gate_frac, gate_frac, gate_frac, tag))
+    # Four-point star: a tight core, a round halo, and thin horizontal /
+    # vertical arms made with a directional avgblur. A single thresholded
+    # pixel (the old look) is a dot, not a star.
+    parts.append('[sfxg%d]split=4[sfc%d][sfh%d][sfhs%d][sfvs%d]'
+                 % (tag, tag, tag, tag, tag))
+    parts.append(
+        "[sfh%d]gblur=sigma=%.2f,"
+        "lutrgb=r='min(val*2.0,255)':g='min(val*2.0,255)':b='min(val*2.0,255)'[sfhalo%d]"
+        % (tag, halo, tag))
+    parts.append(
+        "[sfc%d]gblur=sigma=0.32,"
+        "lutrgb=r='min(val*3.5,255)':g='min(val*3.5,255)':b='min(val*3.5,255)'[sfcore%d]"
+        % (tag, tag))
+    parts.append(
+        "[sfhs%d]avgblur=sizeX=%d:sizeY=1,"
+        "lutrgb=r='min(val*4.5,255)':g='min(val*4.5,255)':b='min(val*4.5,255)'[sfhstr%d]"
+        % (tag, arm, tag))
+    parts.append(
+        "[sfvs%d]avgblur=sizeX=1:sizeY=%d,"
+        "lutrgb=r='min(val*4.5,255)':g='min(val*4.5,255)':b='min(val*4.5,255)'[sfvstr%d]"
+        % (tag, arm, tag))
+    parts.append("[sfcore%d][sfhalo%d]blend=all_mode=screen[sfmix%d]"
+                 % (tag, tag, tag))
+    parts.append("[sfmix%d][sfhstr%d]blend=all_mode=screen[sfmixh%d]"
+                 % (tag, tag, tag))
+    parts.append("[sfmixh%d][sfvstr%d]blend=all_mode=screen[sfmixv%d]"
+                 % (tag, tag, tag))
+
+    cur = '[sfmixv%d]' % tag
+    if streaks:
+        # --- shooting streaks ---------------------------------------------------
+        # Each sprite is a tiny RGBA canvas: RGB is the star colour and alpha
+        # carries the streak shape, so the overlay adds light instead of stamping
+        # black over the rest of the star field.
+        n_shoot = (max(1, min(5, int(round(1 + 4 * i)))) if is_shooting
+                   else max(2, min(10, int(round(2 + 8 * i)))))
+        rnd = _fx_rng(seed ^ 0x5F3A)
+        canvas = max(16, int(round(sw * (0.42 if is_shooting else 0.20))))
+        sr = max(1, int(round(255 * min(1.0, 0.55 + 0.45 * r))))
+        sg = max(1, int(round(255 * min(1.0, 0.55 + 0.45 * g))))
+        sb = max(1, int(round(255 * min(1.0, 0.55 + 0.45 * b))))
+        for k in range(n_shoot):
+            length = canvas * (0.55 + 0.42 * rnd())
+            thick = max(0.62, 0.72 + 0.55 * rnd())
+            slope = (rnd() * 2.0 - 1.0) * 0.16
+            direction = 1.0 if rnd() < 0.68 else -1.0
+            norm = math.hypot(direction, slope) or 1.0
+            ux, uy = direction / norm, slope / norm
+            cx, cy = canvas / 2.0, canvas / 2.0
+            head_r = max(1.4, thick * 2.3)
+            alpha = ("255*(pow(max(0,min(1,((X-%.2f)*%.4f+(Y-%.2f)*%.4f+%.2f)/%.2f)),1.7)"
+                     "*exp(-pow(((X-%.2f)*%.4f-(Y-%.2f)*%.4f)/%.2f,2))"
+                     "+0.55*exp(-(pow((X-%.2f)*%.4f+(Y-%.2f)*%.4f-%.2f,2)"
+                     "+pow((X-%.2f)*%.4f-(Y-%.2f)*%.4f,2))/%.2f))"
+                     % (cx, ux, cy, uy, length / 2.0, length,
+                        cy, uy, cx, ux, thick,
+                        cx, ux, cy, uy, length / 2.0,
+                        cy, uy, cx, ux, head_r * head_r))
+            parts.append(
+                "color=c=black:s=%dx%d:r=%g:d=%.3f,format=rgba,"
+                "geq=r=%d:g=%d:b=%d:a='%s'[ssp%d_%d]"
+                % (canvas, canvas, fps, duration, sr, sg, sb, alpha, tag, k))
+            sweep = (0.30 + 0.55 * rnd()) * (0.55 + 0.9 * speed)
+            vx = max(0.02, sweep) * sw
+            ox = rnd() * (sw + canvas)
+            y0 = 0.06 + 0.86 * rnd()
+            period = "mod(t*%.3f+%.1f,W+w)" % (vx, ox)
+            if direction >= 0:
+                xexpr = "%s-w" % period
+            else:
+                xexpr = "W-(%s-w)" % period
+            yexpr = "%.4f*H%+.5f*(%s)-h/2" % (y0, slope, period)
+            dst = '[sfs%d_%d]' % (tag, k)
+            parts.append("%s[ssp%d_%d]overlay=x='%s':y='%s':eval=frame%s"
+                         % (cur, tag, k, xexpr, yexpr, dst))
+            cur = dst
+    # overlay negotiates YUV when the sprite is RGBA; re-assert RGB before
+    # the twinkle and the lift.
+    parts.append('%sformat=%s[sfstars%d]' % (cur, work_fmt, tag))
+    star_label = '[sfstars%d]' % tag
+
+    # The field itself has to keep moving: a fixed starfield between
+    # streaks reads as "goes still, then flashes again". Each star gets
+    # a slow sine twinkle with its own phase from its position, so the
+    # frame changes continuously without ever strobing.
+    if streaks:
+        tw = 0.75 + 1.15 * speed
+        base, amp = 0.94, 0.20
+    else:
+        # A slow, per-star pulse with real depth, so at any frame some stars
+        # are dim and some are bright instead of a uniform field of plus
+        # signs. The drift is what carries the motion; a fast deep sine here
+        # is what read as "flashing".
+        tw = 0.55 + 1.05 * speed
+        base, amp = 0.86, 0.38
+    twinkle = "%.2f+%.2f*sin((T+%.3f)*%.3f+X*0.21+Y*0.37)" % (base, amp, t_off, tw)
+    parts.append(
+        "%sformat=%s,geq=r='r(X,Y)*(%s)':g='g(X,Y)*(%s)':"
+        "b='b(X,Y)*(%s)'[sftw%d]"
+        % (star_label, work_fmt, twinkle, twinkle, twinkle, tag))
+    star_label = '[sftw%d]' % tag
+
+    maxv = 1023 if str(work_fmt) == 'gbrp10le' else 255
+    # A twinkle has no streak cores to carry it, so the field
+    # itself gets more lift than the shooting-stars preset.
+    lift = 2.20 if not streaks else 1.55
+    parts.append(
+        "%sformat=%s,"
+        "colorchannelmixer=rr=%.3f:gg=%.3f:bb=%.3f,"
+        "scale=%d:%d:flags=bicubic,"
+        "lutrgb=r='min(val*%.2f,%d)':g='min(val*%.2f,%d)':b='min(val*%.2f,%d)',"
+        "crop=%d:%d:x='(in_w-out_w)/2+(in_w-out_w)/2*sin((t+%.3f)*%.4f)':"
+        "y='(in_h-out_h)/2+(in_h-out_h)/2*cos((t+%.3f)*%.4f)'[sfout%d]"
+        % (star_label, work_fmt, cr, cg, cb, bw, bh,
+           lift, maxv, lift, maxv, lift, maxv,
+           w, h, t_off, drift, t_off, drift * 0.77, tag))
+    star_label = '[sfout%d]' % tag
+
+    # --- pink glow ----------------------------------------------------------
+    # "Pink background" is this: a soft radial wash in the layer colour, put
+    # behind the stars. Its centre is the glow area, so dragging the area
+    # carries the pink with it, and its strength is the Pink slider. It is
+    # multiplied by the mask below with the stars, so it never tints a face
+    # and never spills outside the chosen area.
+    area = fx_area_value(layer)
+    pink = fx_pink_value(layer)
+    if pink > 0.004:
+        gw = max(64, int(round(w / 4.0)))
+        gh = max(36, int(round(h / 4.0)))
+        if area is not None:
+            gcx = int(round((area[0] + area[2] / 2.0) * gw))
+            gcy = int(round((area[1] + area[3] / 2.0) * gh))
+        else:
+            gcx, gcy = gw // 2, gh // 2
+        gcx = max(0, min(gw - 1, gcx))
+        gcy = max(0, min(gh - 1, gcy))
+        # The slider is labelled "Pink glow", so the wash is always pink: the
+        # star colour only leans it. Using the star colour straight made the
+        # default near-white layer glow white.
+        try:
+            _wr, _wg, _wb = fx_hex_to_rgb(color, (255, 209, 222))
+        except Exception:
+            _wr, _wg, _wb = (255, 209, 222)
+        _mix = 0.72
+        wash_color = '#%02x%02x%02x' % (
+            int(round(_wr + (255 - _wr) * _mix)),
+            int(round(_wg + (95 - _wg) * _mix)),
+            int(round(_wb + (158 - _wb) * _mix)))
+        # The glow breathes as well: fixed stars over a fixed wash is what
+        # reads as "static", so the pink itself swells on a slow sine.
+        grate = 0.9 + 1.6 * speed
+        gbreath = "%.3f+%.3f*sin((T+%.3f)*%.3f)" % (0.84, 0.16, t_off, grate)
+        parts.append(
+            "gradients=s=%dx%d:r=%g:c0=%s:c1=black:type=radial:x0=%d:y0=%d:x1=%d:y1=%d:"
+            "speed=1e-05:duration=%.3f,"
+            "geq=r='r(X,Y)*(%s)':g='g(X,Y)*(%s)':b='b(X,Y)*(%s)',"
+            "format=%s,scale=%d:%d:flags=bilinear[sfwash%d]"
+            % (gw, gh, fps, wash_color, gcx, gcy, gw, gh, duration,
+               gbreath, gbreath, gbreath, work_fmt, w, h, tag))
+        parts.append(
+            "%s[sfwash%d]blend=all_mode=screen:all_opacity=%.3f[sfglow%d]"
+            % (star_label, tag, 0.55 * pink, tag))
+        star_label = '[sfglow%d]' % tag
+
+    # --- keep-out mask: faces, and everything outside the glow area ---------
+    # Applied after the crop sway and at quarter resolution, so the boxes line
+    # up with the frame (not the padded star canvas) and the edge stays cheap.
+    face_segs = [s for s in (faces or []) if s]
+    holes = fx_holes_value(layer)
+    bg_only = bool(layer.get('bg_only', layer.get('preset') in ('sparkle', 'shooting')))
+    if (face_segs or area is not None or holes or bg_only) and w > 16 and h > 16:
+        mw = max(64, int(round(w / 4.0)))
+        mh = max(36, int(round(h / 4.0)))
+        if area is not None:
+            ax, ay, aw, ah = area
+            chain = ("color=c=black:s=%dx%d:r=%g:d=%.3f,format=%s,"
+                     % (mw, mh, fps, duration, work_fmt))
+            chain += ("drawbox=x=%d:y=%d:w=%d:h=%d:color=white:t=fill"
+                      % (int(round(ax * mw)), int(round(ay * mh)),
+                         max(2, int(round(aw * mw))),
+                         max(2, int(round(ah * mh)))))
+        elif bg_only:
+            chain = ("gradients=s=%dx%d:r=%g:c0=0x383838:c1=white:type=radial:"
+                     "x0=%d:y0=%d:x1=%d:y1=%d:speed=1e-05:duration=%.3f,format=%s"
+                     % (mw, mh, fps, mw // 2, mh // 2, mw, mh, duration, work_fmt))
+        else:
+            chain = ("color=c=white:s=%dx%d:r=%g:d=%.3f,format=%s"
+                     % (mw, mh, fps, duration, work_fmt))
+        for hx, hy, hw2, hh2 in holes:
+            _hx = max(0, int(round(hx * mw)))
+            _hy = max(0, int(round(hy * mh)))
+            _hw = max(2, int(round(hw2 * mw)))
+            _hh = max(2, int(round(hh2 * mh)))
+            _hw = min(_hw, mw - _hx)
+            _hh = min(_hh, mh - _hy)
+            if _hw < 1 or _hh < 1:
+                continue
+            chain += (",drawbox=x=%d:y=%d:w=%d:h=%d:color=black:t=fill"
+                      % (_hx, _hy, _hw, _hh))
+        for seg in face_segs:
+            try:
+                t0, t1, fx, fy, fw, fh = seg
+            except Exception:
+                continue
+            bx = max(0, int(round(float(fx) * mw)))
+            by = max(0, int(round(float(fy) * mh)))
+            bwid = max(2, int(round(float(fw) * mw)))
+            bhei = max(2, int(round(float(fh) * mh)))
+            bwid = min(bwid, mw - bx)
+            bhei = min(bhei, mh - by)
+            if bwid < 1 or bhei < 1:
+                continue
+            chain += (",drawbox=x=%d:y=%d:w=%d:h=%d:color=black:t=fill:"
+                      "enable='between(t,%.3f,%.3f)'"
+                      % (bx, by, bwid, bhei,
+                         max(0.0, float(t0)), max(0.0, float(t1))))
+        _sigmas = []
+        if area is not None:
+            # A hard-edged rectangle reads as a sticker on the footage. The
+            # feather scales with the patch so its border fades out.
+            _bw = max(2, int(round(area[2] * mw)))
+            _bh = max(2, int(round(area[3] * mh)))
+            _sigmas.append(max(1.2, min(_bw, _bh) * 0.05))
+        if holes:
+            # Cut-outs get a soft edge but must keep their middle fully
+            # clear. Cap the blur by the smallest hole: with a large glow
+            # area, the area's feather would otherwise wipe a small cut-out
+            # out again.
+            _sigmas.append(max(1.0, min(min(h[2] for h in holes) * mw,
+                                        min(h[3] for h in holes) * mh) * 0.10))
+        _sigma = (min(_sigmas) if _sigmas
+                  else (max(6.0, min(mw, mh) * 0.045) if face_segs else max(1.2, min(mw, mh) * 0.014)))
+        chain += (",gblur=sigma=%.2f,scale=%d:%d:flags=bilinear[sfmask%d]"
+                  % (_sigma, w, h, tag))
+        parts.append(chain)
+        parts.append("%s[sfmask%d]blend=all_mode=multiply[sfsafe%d]"
+                     % (star_label, tag, tag))
+        star_label = '[sfsafe%d]' % tag
+    return parts, star_label
+
+
+def _fx_sparkle_parts(base, layer, width, height, fps, duration,
+                      work_fmt='gbrp', tag=0, enable='', faces=None,
+                      streaks=True):
+    """Composite the starfield over `base` for the export graph."""
+    parts, star = _fx_star_field_parts(layer, width, height, fps, duration,
+                                       work_fmt, tag, faces, streaks)
+    i = fx_intensity(layer)
+    # The twinkle has no streak cores, so its stars carry the effect
+    # and need a little more presence than the shooting-stars preset.
+    # Match the GPU preview's shooting gain; Sparkle keeps its own look.
+    op = (0.70 + 0.30 * i) if not streaks else (0.50 + 0.45 * i)
+    out = '[vfx%d]' % tag
+    parts.append(
+        "%s%sblend=all_mode=screen:all_opacity=%.2f%s%s"
+        % (base, star, op, enable, out))
+    return parts, out
+
+def build_video_fx_preview_graph(layers, t, base_label='[fxin]', fps=60.0,
+                                 width=1280, height=720, face_tracks=None,
+                                 time_offset=0.0):
+    """Complex mpv lavfi graph for the real preview, including particles.
+
+    mpv's lavfi bridge accepts a graph with generated sources, but the base
+    video arrives as YUV. Blend in RGB or the chroma planes get screened too
+    (the "whole preview turned pink" bug). Generated layers are built at the
+    frame's own size, so they blend directly; no scale2ref, which
+    produced a full-bright frame instead of masked stars when both inputs
+    were already the same size. Returns '' when no sparkle, gradient or glow
+    is active; the caller then uses the cheap single-chain approximation.
+
+    Sparkle runs through this graph (preview/export parity). Shooting Stars
+    is drawn by the GPU overlay (_FxGLPainter) when the GL backend is live;
+    this graph also provides the CPU fallback for it.
+    """
+    active = [l for l in (layers or [])
+              if isinstance(l, dict) and fx_layer_active(l, t)]
+    if not any(l.get('preset') in ('sparkle', 'shooting', 'gradient', 'glow')
+               for l in active):
+        return ''
+    try:
+        _pw = max(16, int(width or 1280))
+        _ph = max(16, int(height or 720))
+    except Exception:
+        _pw, _ph = 1280, 720
+    try:
+        fps_v = float(fps or 60.0)
+    except Exception:
+        fps_v = 60.0
+    parts = ['%sformat=gbrp[fxrgb]' % base_label]
+    cur = '[fxrgb]'
+    for idx, layer in enumerate(active):
+        preset = layer.get('preset')
+        if preset not in VIDEO_FX_PRESETS:
+            continue
+        out = '[fxpv%d]' % idx
+        mark = len(parts)
+        prev_cur = cur
+        try:
+            if preset in ('sparkle', 'shooting'):
+                faces = None
+                if face_tracks:
+                    faces = face_tracks.get(layer.get('id'))
+                sparts, star = _fx_star_field_parts(
+                    layer, _pw, _ph, fps_v, 86400.0, 'gbrp', idx, faces,
+                    streaks=(preset == 'shooting'), t_off=time_offset)
+                parts.extend(sparts)
+                # Same opacity formula as the export (_fx_sparkle_parts), or
+                # the preview the user approves is dimmer than the render.
+                _i = fx_intensity(layer)
+                _op = (0.50 + 0.45 * _i) if preset == 'shooting' else (0.70 + 0.30 * _i)
+                parts.append(
+                    '%s%sblend=all_mode=screen:all_opacity=%.2f[fxpv%d]'
+                    % (cur, star, _op, idx))
+            elif preset == 'gradient':
+                i = fx_intensity(layer)
+                color = fx_clean_color(layer.get('color'), '#ff4fd8')
+                color2 = fx_clean_color(layer.get('color2'), '#132b4f')
+                speed = 0.012 + 0.12 * fx_layer_speed(layer)
+                gw = max(64, _pw // 2)
+                gh = max(36, _ph // 2)
+                parts.append(
+                    'gradients=s=%dx%d:r=%g:c0=%s:c1=%s:x0=0:y0=0:x1=%d:y1=%d:'
+                    'speed=%.3f:duration=86400,format=gbrp,'
+                    'scale=%d:%d:flags=bicubic[gpv%d]'
+                    % (gw, gh, fps_v, color, color2, gw, gh, speed,
+                       _pw, _ph, idx))
+                parts.append(
+                    '%s[gpv%d]blend=all_mode=softlight:all_opacity=%.2f[fxpv%d]'
+                    % (cur, idx, 0.26 + 0.44 * i, idx))
+            elif preset == 'glow':
+                i = fx_intensity(layer)
+                hi = 140
+                parts.append('%ssplit[gb%d][gf%d]' % (cur, idx, idx))
+                parts.append(
+                    "[gf%d]lutrgb=r='if(gt(val,%d),min((val-%d)*2.2,255),0)':"
+                    "g='if(gt(val,%d),min((val-%d)*2.2,255),0)':"
+                    "b='if(gt(val,%d),min((val-%d)*2.2,255),0)',"
+                    "scale=iw/2:ih/2:flags=bilinear,gblur=sigma=%.2f:steps=1[gblur%d]"
+                    % (idx, hi, hi, hi, hi, hi, hi, 2.5 + 14.0 * i, idx))
+                parts.append(
+                    '[gblur%d]scale=%d:%d:flags=bilinear[gbloom%d]'
+                    % (idx, _pw, _ph, idx))
+                parts.append(
+                    '[gb%d][gbloom%d]blend=all_mode=screen:all_opacity=%.2f[fxpv%d]'
+                    % (idx, idx, 0.10 + 0.55 * i, idx))
+            else:
+                chain = _fx_chain_filters(layer, _pw, _ph, 255)
+                if not chain:
+                    continue
+                # Re-assert RGB: unsharp/vignette/chromashift negotiate YUV,
+                # and a later sparkle blend would screen chroma (pink flood).
+                parts.append('%s%s,format=gbrp%s' % (cur, ','.join(chain), out))
+            cur = out
+        except Exception:
+            del parts[mark:]
+            cur = prev_cur
+            continue
+    parts.append('%sformat=yuv420p' % cur)
+    return ';'.join(parts)
+
+
+def render_gpu_fx_clip(layer, surface, width, height, fps, duration, dest_path, log=None, gl_widget=None, progress_cb=None, cancel_check=None):
+    """Render a sparkle/shooting layer on GPU using the exact preview shader (_FX_GL_FRAG).
+    Reuses the preview QOpenGLWidget's proven GL context when available (falling back to QOffscreenSurface)."""
+    if gl_widget is None and surface is None:
+        return False, 0.0
+    try:
+        from PyQt6.QtGui import QOpenGLContext, QImage
+        from PyQt6.QtOpenGL import QOpenGLFramebufferObject
+        ctx = None
+        if gl_widget is not None:
+            try:
+                gl_widget.makeCurrent()
+                if QOpenGLContext.currentContext() is None:
+                    gl_widget = None
+            except Exception:
+                gl_widget = None
+        if gl_widget is None:
+            if surface is None:
+                return False, 0.0
+            ctx = QOpenGLContext()
+            ctx.setFormat(surface.format())
+            if not ctx.create() or not ctx.makeCurrent(surface):
+                if log:
+                    log("GPU FX: offscreen QOpenGLContext makeCurrent failed.")
+                return False, 0.0
+        try:
+            from PyQt6.QtOpenGL import QOpenGLFunctions_2_0
+            fn = QOpenGLFunctions_2_0()
+            if not fn.initializeOpenGLFunctions():
+                if log:
+                    log("GPU FX: QOpenGLFunctions_2_0 init failed.")
+                return False, 0.0
+            painter = _FxGLPainter()
+            if not painter.ensure():
+                if log:
+                    log(f"GPU FX: shader compile failed ({painter.err}).")
+                return False, 0.0
+            fx_w = max(16, int(width))
+            fx_h = max(16, int(height))
+            fx_w -= fx_w % 2
+            fx_h -= fx_h % 2
+            fx_fps = min(60.0, max(1.0, float(fps or 24.0)))
+            s_t = layer.get('start')
+            e_t = layer.get('end')
+            start_off = max(0.0, float(s_t)) if s_t is not None else 0.0
+            if s_t is not None and e_t is not None:
+                clip_dur = max(0.5, float(e_t) - start_off)
+            else:
+                clip_dur = max(1.0, float(duration or 12.0))
+            n_frames = max(1, int(round(clip_dur * fx_fps)))
+            area = fx_area_value(layer)
+            holes = fx_holes_value(layer)
+            if fx_w >= fx_h:
+                W = 256
+                H = max(64, int(round(256.0 * fx_h / max(1, fx_w))))
+            else:
+                H = 256
+                W = max(64, int(round(256.0 * fx_w / max(1, fx_h))))
+            mask_img = QImage(W, H, QImage.Format.Format_RGBA8888)
+            mask_img.fill(QColor(255, 255, 255))
+            if area is not None or holes:
+                mp = QPainter(mask_img)
+                mp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                mp.setPen(Qt.PenStyle.NoPen)
+                mp.setBrush(QColor(0, 0, 0))
+                if area:
+                    ax, ay, aw, ah = [max(0.0, min(1.0, float(v))) for v in area]
+                    mp.drawRect(0, 0, W, int(round(ay * H)))
+                    mp.drawRect(0, int(round((ay + ah) * H)), W, H)
+                    mp.drawRect(0, int(round(ay * H)), int(round(ax * W)), int(round(ah * H)))
+                    mp.drawRect(int(round((ax + aw) * W)), int(round(ay * H)), W, int(round(ah * H)))
+                for hx, hy, hw, hh in (holes or []):
+                    mp.drawRect(int(round(hx * W)), int(round(hy * H)),
+                                max(1, int(round(hw * W))), max(1, int(round(hh * H))))
+                mp.end()
+                _div = 28 if area else 6
+                small = mask_img.scaled(max(6, W // _div), max(6, H // _div),
+                                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                                        Qt.TransformationMode.SmoothTransformation)
+                mask_img = small.scaled(W, H, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                        Qt.TransformationMode.SmoothTransformation)
+            i = fx_intensity(layer)
+            gain = 0.50 + 0.45 * i
+            r, g, b = fx_hex_to_rgb(fx_clean_color(layer.get('color'), '#ffd1ec'))
+            preset = layer.get('preset')
+            state = {
+                'id': str(layer.get('id')),
+                'mask': mask_img,
+                'mask_key': ('export',),
+                'area': tuple(area) if area else (0.0, 0.0, 0.0, 0.0),
+                'color': (r / 255.0, g / 255.0, b / 255.0),
+                'gain': float(gain),
+                'pink': float(fx_pink_value(layer)),
+                'speed': float(fx_layer_speed(layer)),
+                'intensity': float(i),
+                'seed': float(fx_layer_seed(layer, 0) % 1000),
+                'shooting': 1.0 if preset == 'shooting' else 0.0,
+                'bg_only': 1.0 if layer.get('bg_only', True) else 0.0,
+                'premul': 0.0,
+            }
+            fbo = QOpenGLFramebufferObject(fx_w, fx_h, QOpenGLFramebufferObject.Attachment.NoAttachment)
+            if not fbo.isValid():
+                painter.destroy()
+                if log:
+                    log(f"GPU FX: FBO {fx_w}x{fx_h} invalid.")
+                return False, 0.0
+            cmd = ['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgra',
+                   '-s', f'{fx_w}x{fx_h}', '-r', f'{fx_fps:.6f}', '-i', 'pipe:0',
+                   '-c:v', 'ffv1', '-level', '3', '-slices', '4', '-slicecrc', '0', '-pix_fmt', 'bgra', dest_path]
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            err_txt = ''
+            try:
+                for fi in range(n_frames):
+                    state['time'] = start_off + (fi / fx_fps)
+                    fbo.bind()
+                    fn.glViewport(0, 0, fx_w, fx_h)
+                    fn.glClearColor(0.0, 0.0, 0.0, 0.0)
+                    fn.glClear(0x4000)
+                    painter.render(fn, [state], fx_w, fx_h, (0.0, 0.0, 1.0, 1.0), (fx_w, fx_h))
+                    fbo.release()
+                    img = fbo.toImage().convertToFormat(QImage.Format.Format_ARGB32)
+                    ptr = img.constBits()
+                    ptr.setsize(fx_w * fx_h * 4)
+                    proc.stdin.write(bytes(ptr))
+                    if (fi % 12 == 11 or fi + 1 == n_frames) and (progress_cb is not None or cancel_check is not None):
+                        if progress_cb is not None:
+                            progress_cb(fi + 1, n_frames)
+                        if gl_widget is not None:
+                            gl_widget.doneCurrent()
+                        elif ctx is not None:
+                            ctx.doneCurrent()
+                        QApplication.processEvents()
+                        if cancel_check is not None and cancel_check():
+                            try:
+                                proc.stdin.close()
+                                proc.kill()
+                                proc.wait()
+                            except Exception:
+                                pass
+                            return False, 0.0
+                        if gl_widget is not None:
+                            gl_widget.makeCurrent()
+                        elif ctx is not None:
+                            ctx.makeCurrent(surface)
+                proc.stdin.close()
+                proc.wait()
+                if proc.stderr is not None:
+                    err_txt = proc.stderr.read().decode(errors='replace').strip()
+            finally:
+                try:
+                    fbo.release()
+                except Exception:
+                    pass
+                try:
+                    painter.destroy()
+                except Exception:
+                    pass
+            if proc.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 512:
+                return True, clip_dur
+            if log:
+                log(f"GPU FX: ffmpeg encode failed (rc={proc.returncode}): {err_txt or 'unknown error'}")
+            return False, 0.0
+        finally:
+            if gl_widget is not None:
+                try:
+                    gl_widget.doneCurrent()
+                except Exception:
+                    pass
+            elif ctx is not None:
+                ctx.doneCurrent()
+    except Exception as exc:
+        if log:
+            try:
+                log(f"GPU FX pre-render skipped ({exc}); using FFmpeg fallback.")
+            except Exception:
+                pass
+        return False, 0.0
+
+
+def build_video_fx_graph(label_in, layers, width, height, fps, duration,
+                         pix_fmt='yuv420p', log=None, face_tracks=None, gpu_fx_inputs=None):
+    """Compile the layered FX stack into FFmpeg filter_complex parts.
+
+    Composite effects run in planar RGB: screen/softlight blending in YUV
+    corrupts chroma and washes colours. Each preset keeps its own time range
+    through the filter's enable support (or the final blend for generated
+    layers), so export matches the timeline. Returns (parts, out_label,
+    applied_count).
+    """
+    parts = []
+    cur = label_in
+    applied = 0
+    try:
+        w = max(16, int(width or 1920))
+        h = max(16, int(height or 1080))
+        fps_v = float(fps or 60.0)
+        dur_v = max(0.1, float(duration or 1.0))
+    except Exception:
+        w, h, fps_v, dur_v = 1920, 1080, 60.0, 1.0
+    final_fmt = 'yuv420p' if 'cuda' in str(pix_fmt or '').lower() else (pix_fmt or 'yuv420p')
+    work_fmt = 'gbrp10le' if any(k in str(final_fmt).lower() for k in ('10', 'p010', 'p012')) else 'gbrp'
+    maxv = 1023 if work_fmt == 'gbrp10le' else 255
+    need_rgb = any(isinstance(l, dict) and l.get('preset') in
+                   ('sparkle', 'shooting', 'gradient', 'glow', 'tint', 'sepia',
+                    'bw')
+                   for l in (layers or []))
+    if need_rgb:
+        parts.append('%sformat=%s[fxrgb]' % (cur, work_fmt))
+        cur = '[fxrgb]'
+    for layer in list(layers or []):
+        if not isinstance(layer, dict):
+            continue
+        preset = layer.get('preset')
+        if preset not in VIDEO_FX_PRESETS:
+            continue
+        enable = _fx_enable_suffix(layer)
+        out = '[vfx%d]' % applied
+        mark = len(parts)
+        prev_cur = cur
+        try:
+            _layer_area = fx_area_value(layer)
+            _layer_holes = fx_holes_value(layer)
+            if preset in ('sparkle', 'shooting'):
+                lid = str(layer.get('id'))
+                if gpu_fx_inputs and lid in gpu_fx_inputs:
+                    inp_idx = gpu_fx_inputs[lid]
+                    fx_lbl = '[gfx%d]' % applied
+                    parts.append('[%d:v]scale=%d:%d:flags=lanczos,format=rgba%s' % (inp_idx, w, h, fx_lbl))
+                    faces = face_tracks.get(lid) if face_tracks else None
+                    if faces or _layer_area is not None or _layer_holes:
+                        mw = max(64, int(round(w / 4.0)))
+                        mh = max(36, int(round(h / 4.0)))
+                        if _layer_area is not None:
+                            _ax, _ay, _aw, _ah = _layer_area
+                            mchain = 'color=c=black:s=%dx%d:r=%g:d=%.3f,format=gray' % (mw, mh, fps_v, dur_v)
+                            mchain += (',drawbox=x=%d:y=%d:w=%d:h=%d:color=white:t=fill'
+                                       % (max(0, int(round(_ax * mw))),
+                                          max(0, int(round(_ay * mh))),
+                                          max(2, min(mw, int(round(_aw * mw)))),
+                                          max(2, min(mh, int(round(_ah * mh))))))
+                        else:
+                            mchain = 'color=c=white:s=%dx%d:r=%g:d=%.3f,format=gray' % (mw, mh, fps_v, dur_v)
+                        for _hx, _hy, _hw, _hh in (_layer_holes or []):
+                            _bx = max(0, int(round(_hx * mw)))
+                            _by = max(0, int(round(_hy * mh)))
+                            _bw = min(max(2, int(round(_hw * mw))), mw - _bx)
+                            _bh = min(max(2, int(round(_hh * mh))), mh - _by)
+                            if _bw >= 1 and _bh >= 1:
+                                mchain += ',drawbox=x=%d:y=%d:w=%d:h=%d:color=black:t=fill' % (_bx, _by, _bw, _bh)
+                        for seg in (faces or []):
+                            try:
+                                t0, t1, fx, fy, fw, fh = seg
+                            except Exception:
+                                continue
+                            bx = max(0, int(round(float(fx) * mw)))
+                            by = max(0, int(round(float(fy) * mh)))
+                            bw2 = min(max(2, int(round(float(fw) * mw))), mw - bx)
+                            bh2 = min(max(2, int(round(float(fh) * mh))), mh - by)
+                            if bw2 >= 1 and bh2 >= 1:
+                                mchain += (",drawbox=x=%d:y=%d:w=%d:h=%d:color=black:t=fill:enable='between(t,%.3f,%.3f)'"
+                                           % (bx, by, bw2, bh2, max(0.0, float(t0)), max(0.0, float(t1))))
+                        _blur_sig = 1.5 if (_layer_area is not None or _layer_holes) else 24.0
+                        _blur_steps = 1 if (_layer_area is not None or _layer_holes) else 2
+                        mchain += ',gblur=sigma=%.1f:steps=%d,scale=%d:%d:flags=bilinear[gfxm%d]' % (_blur_sig, _blur_steps, w, h, applied)
+                        parts.append(mchain)
+                        parts.append('%ssplit[gfxrgb%d][gfxasrc%d]' % (fx_lbl, applied, applied))
+                        parts.append('[gfxasrc%d]alphaextract[gfxa0_%d]' % (applied, applied))
+                        parts.append('[gfxa0_%d][gfxm%d]blend=all_mode=multiply[gfxa1_%d]' % (applied, applied, applied))
+                        parts.append('[gfxrgb%d][gfxa1_%d]alphamerge[gfxa%d]' % (applied, applied, applied))
+                        fx_lbl = '[gfxa%d]' % applied
+                    parts.append('%s%soverlay=0:0:format=rgb:alpha=straight:eof_action=pass%s%s' % (cur, fx_lbl, enable, out))
+                else:
+                    faces = None
+                    if face_tracks:
+                        faces = face_tracks.get(layer.get('id'))
+                    sparts, out = _fx_sparkle_parts(
+                        cur, layer, w, h, fps_v, dur_v, work_fmt, applied,
+                        enable, faces, streaks=(preset == 'shooting'))
+                    parts.extend(sparts)
+            elif preset == 'glow':
+                base = '[vfxb%d]' % applied
+                fx = '[vfxf%d]' % applied
+                blurred = '[vfxg%d]' % applied
+                i = fx_intensity(layer)
+                sigma = 2.5 + 14.0 * i
+                op = 0.10 + 0.55 * i
+                hi = int(round(maxv * 0.55))
+                gw = max(32, w // 2)
+                gh = max(18, h // 2)
+                parts.append('%ssplit%s%s' % (cur, base, fx))
+                parts.append(
+                    "%sformat=%s,lutrgb="
+                    "r='if(gt(val,%d),min((val-%d)*2.2,%d),0)':"
+                    "g='if(gt(val,%d),min((val-%d)*2.2,%d),0)':"
+                    "b='if(gt(val,%d),min((val-%d)*2.2,%d),0)',"
+                    "scale=%d:%d:flags=bilinear,gblur=sigma=%.2f:steps=2,"
+                    "scale=%d:%d:flags=bicubic%s"
+                    % (fx, work_fmt, hi, hi, maxv, hi, hi, maxv, hi, hi, maxv,
+                       gw, gh, sigma, w, h, blurred))
+                parts.append('%s%sblend=all_mode=screen:all_opacity=%.2f%s%s' %
+                             (base, blurred, op, enable, out))
+            elif preset == 'gradient':
+                i = fx_intensity(layer)
+                color = fx_clean_color(layer.get('color'), '#ff4fd8')
+                color2 = fx_clean_color(layer.get('color2'), '#132b4f')
+                speed = 0.012 + 0.12 * fx_layer_speed(layer)
+                op = 0.26 + 0.44 * i
+                gw = max(64, w // 2)
+                gh = max(36, h // 2)
+                src = ('gradients=s=%dx%d:r=%g:c0=%s:c1=%s:x0=0:y0=0:x1=%d:y1=%d:'
+                       'speed=%.3f:duration=%.3f,format=%s,scale=%d:%d:flags=bicubic'
+                       % (gw, gh, fps_v, color, color2, gw, gh, speed, dur_v,
+                          work_fmt, w, h))
+                parts.append('%s[fxsrc%d]' % (src, applied))
+                parts.append('%s[fxsrc%d]blend=all_mode=softlight:all_opacity=%.2f%s%s' %
+                             (cur, applied, op, enable, out))
+            else:
+                chain = _fx_chain_filters(layer, w, h, maxv)
+                if not chain:
+                    continue
+                chain = [c + enable for c in chain]
+                # Re-assert the working format after YUV-only chain filters
+                # (unsharp, vignette, chromashift) so a later star/glow blend
+                # cannot hit the old YUV chroma flood.
+                if _layer_area is not None or _layer_holes:
+                    _raw_out = '[vfxraw%d]' % applied
+                    parts.append('%ssplit[vfxorig%d][vfxwork%d]' % (cur, applied, applied))
+                    parts.append('[vfxwork%d]%s,format=%s%s' % (applied, ','.join(chain), work_fmt, _raw_out))
+                    parts.append('%sformat=%s[vfxorigf%d]' % ('[vfxorig%d]' % applied, work_fmt, applied))
+                    _mw = max(64, int(round(w / 4.0)))
+                    _mh = max(36, int(round(h / 4.0)))
+                    if _layer_area is not None:
+                        _ax, _ay, _aw, _ah = _layer_area
+                        _mc = 'color=c=black:s=%dx%d:r=%g:d=%.3f,format=gray' % (_mw, _mh, fps_v, dur_v)
+                        _mc += (',drawbox=x=%d:y=%d:w=%d:h=%d:color=white:t=fill'
+                                % (max(0, int(round(_ax * _mw))),
+                                   max(0, int(round(_ay * _mh))),
+                                   max(2, min(_mw, int(round(_aw * _mw)))),
+                                   max(2, min(_mh, int(round(_ah * _mh))))))
+                    else:
+                        _mc = 'color=c=white:s=%dx%d:r=%g:d=%.3f,format=gray' % (_mw, _mh, fps_v, dur_v)
+                    for _hx, _hy, _hw, _hh in (_layer_holes or []):
+                        _bx = max(0, int(round(_hx * _mw)))
+                        _by = max(0, int(round(_hy * _mh)))
+                        _bw = min(max(2, int(round(_hw * _mw))), _mw - _bx)
+                        _bh = min(max(2, int(round(_hh * _mh))), _mh - _by)
+                        if _bw >= 1 and _bh >= 1:
+                            _mc += ',drawbox=x=%d:y=%d:w=%d:h=%d:color=black:t=fill' % (_bx, _by, _bw, _bh)
+                    _mc += ',gblur=sigma=1.2:steps=1,scale=%d:%d:flags=bilinear,format=%s[vfxmask%d]' % (w, h, work_fmt, applied)
+                    parts.append(_mc)
+                    parts.append('[vfxorigf%d]%s[vfxmask%d]maskedmerge%s' % (applied, _raw_out, applied, out))
+                else:
+                    parts.append('%s%s,format=%s%s' % (cur, ','.join(chain), work_fmt, out))
+            # Also clip glow / gradient layers when a crop area or hole is set
+            if preset in ('glow', 'gradient') and (_layer_area is not None or _layer_holes):
+                _masked_out = '[vfxcm%d]' % applied
+                _mw = max(64, int(round(w / 4.0)))
+                _mh = max(36, int(round(h / 4.0)))
+                if _layer_area is not None:
+                    _ax, _ay, _aw, _ah = _layer_area
+                    _mc = 'color=c=black:s=%dx%d:r=%g:d=%.3f,format=gray' % (_mw, _mh, fps_v, dur_v)
+                    _mc += (',drawbox=x=%d:y=%d:w=%d:h=%d:color=white:t=fill'
+                            % (max(0, int(round(_ax * _mw))),
+                               max(0, int(round(_ay * _mh))),
+                               max(2, min(_mw, int(round(_aw * _mw)))),
+                               max(2, min(_mh, int(round(_ah * _mh))))))
+                else:
+                    _mc = 'color=c=white:s=%dx%d:r=%g:d=%.3f,format=gray' % (_mw, _mh, fps_v, dur_v)
+                for _hx, _hy, _hw, _hh in (_layer_holes or []):
+                    _bx = max(0, int(round(_hx * _mw)))
+                    _by = max(0, int(round(_hy * _mh)))
+                    _bw = min(max(2, int(round(_hw * _mw))), _mw - _bx)
+                    _bh = min(max(2, int(round(_hh * _mh))), _mh - _by)
+                    if _bw >= 1 and _bh >= 1:
+                        _mc += ',drawbox=x=%d:y=%d:w=%d:h=%d:color=black:t=fill' % (_bx, _by, _bw, _bh)
+                _mc += ',gblur=sigma=1.5:steps=1,scale=%d:%d:flags=bilinear,format=%s[vfxmg%d]' % (w, h, work_fmt, applied)
+                # Replace the last blend target label by merging with a duplicate of prev_cur
+                _prev_split_a = '[vfxgpa%d]' % applied
+                _prev_split_b = '[vfxgpb%d]' % applied
+                parts.insert(mark, '%ssplit%s%s' % (prev_cur, _prev_split_a, _prev_split_b))
+                parts[mark + 1] = parts[mark + 1].replace(prev_cur, _prev_split_b, 1)
+                parts.append(_mc)
+                parts.append('%s%s[vfxmg%d]maskedmerge%s' % (_prev_split_a, out, applied, _masked_out))
+                out = _masked_out
+            cur = out
+            applied += 1
+        except Exception as exc:
+            del parts[mark:]
+            cur = prev_cur
+            if log:
+                try:
+                    log('FX layer %s skipped: %s' % (preset, exc))
+                except Exception:
+                    pass
+    if need_rgb:
+        out = '[vfxout]'
+        parts.append('%sformat=%s%s' % (cur, final_fmt, out))
+        cur = out
+    if applied and log:
+        try:
+            log('Video FX: %d layer(s) compiled for export.' % applied)
+        except Exception:
+            pass
+    return parts, cur, applied
+
+
+def build_video_fx_preview_chain(layers, t, width=1920, height=1080):
+    """Fallback single-chain preview for when no particle graph is needed.
+
+    The real sparkle preview uses build_video_fx_preview_graph(); this chain
+    is used for other effects, or as a safe fallback if that graph cannot be
+    built. Its sparkle branch is only an approximation (faint tint + fine
+    shimmer).
+    """
+    out = []
+    for layer in list(layers or []):
+        if not isinstance(layer, dict) or not fx_layer_active(layer, t):
+            continue
+        preset = layer.get('preset')
+        i = fx_intensity(layer)
+        color = layer.get('color') or '#ff69b4'
+        if preset in ('sparkle', 'shooting'):
+            # Only reached when libmpv rejects the real graph. Do NOT add
+            # noise here: on a YUV frame it generates coloured chroma static
+            # (the green/pink scanline corruption seen after a project reload).
+            # A soft tint is a clean degraded preview; the real graph returns
+            # once the portrait/landscape size is known.
+            out.append(_fx_tint_filter(color, i * 0.22, 255))
+        elif preset == 'gradient':
+            out.append(_fx_tint_filter(color, i * 0.35, 255))
+        elif preset == 'glow':
+            out.append('gblur=sigma=%.2f:steps=1' % (0.6 + 2.0 * i))
+        else:
+            out.extend(_fx_chain_filters(layer, width, height, 255))
+    return out
+
+
+def ai_color_from_text(text):
+    low = ' ' + str(text or '').lower() + ' '
+    m = re.search(r'#[0-9a-f]{6}\b', low)
+    if m:
+        return m.group(0)
+    for name in sorted(AI_FX_COLORS, key=len, reverse=True):
+        if re.search(r'\b' + re.escape(name) + r'\b', low):
+            return AI_FX_COLORS[name]
+    return None
+
+
+def ai_fx_layers_from_text(text, start=None, end=None, color_hint=None, soft_tint_hint=False):
+    """Map one natural-language chunk to zero or more FX layers.
+
+    color_hint / soft_tint_hint carry prompt-wide context into a split clause
+    ("make the filter pink" + "with a sparkle"): the tint stays soft and the
+    stars keep the requested colour even though the words live in different
+    clauses.
+    """
+    low = ' ' + str(text or '').lower() + ' '
+    if ('black and white' in low or 'black & white' in low or 'black_and_white' in low
+            or 'b&w' in low or 'grayscale' in low or 'greyscale' in low):
+        return []
+    has_sparkle = any(k in low for k in ('sparkle', 'glitter', 'shimmer', 'twinkle'))
+    has_shooting = any(k in low for k in ('shooting star', 'meteor', 'comet'))
+    has_glow = any(k in low for k in ('glow', 'bloom', 'dreamy'))
+    has_gradient = any(k in low for k in ('gradient', 'rainbow', 'color wash', 'colour wash'))
+    has_vignette = 'vignette' in low
+    has_grain = ('grain' in low or 'film noise' in low) and 'denoise' not in low
+    has_pixel = any(k in low for k in ('pixelate', 'pixelated', '8-bit', '8 bit', 'low res'))
+    has_vhs = any(k in low for k in ('vhs', 'glitch', 'scanline', 'scan line'))
+    has_blur = 'blur' in low
+    has_sharpen = 'sharpen' in low
+    has_sepia = 'sepia' in low
+    has_letterbox = any(k in low for k in ('letterbox', 'cinema bars', 'black bars'))
+    has_border = (bool(re.search(r'\b(border|outline)\b', low))
+                  or (bool(re.search(r'\bframe\b', low)) and 'framerate' not in low))
+    has_tint = 'tint' in low
+    soft_tint = False
+    color = ai_color_from_text(low) or color_hint
+    make_word = bool(re.search(r'\bmake (?:it|the|this)\b', low))
+    if color and make_word and (has_sparkle or has_gradient or has_glow) and not has_tint:
+        # "make the filter pink ... with a sparkle" adds a soft pink tint to
+        # the footage as well as pink stars. "add a pink sparkle" is stars only.
+        has_tint = True
+        soft_tint = True
+    animated = 'animated' in low or 'moving' in low or 'alive' in low
+    filter_word = any(k in low for k in ('filter', 'effect', 'look', 'colour', 'color', 'make it', 'make the'))
+    explicit = (has_sparkle or has_shooting or has_glow or has_gradient or has_vignette or has_grain or
+                has_pixel or has_vhs or has_blur or has_sharpen or has_sepia or
+                has_letterbox or has_border or has_tint)
+    if not explicit:
+        if animated and color:
+            has_gradient = True
+        elif color and filter_word:
+            has_tint = True
+        else:
+            return []
+    if (soft_tint_hint and has_tint and color
+            and not (has_sparkle or has_gradient or has_glow)):
+        soft_tint = True
+    if 'light' in low or 'subtle' in low or 'slight' in low:
+        val = 35
+    elif 'heavy' in low or 'strong' in low or 'very' in low or 'max' in low:
+        val = 88
+    else:
+        val = None
+    out = []
+    if has_tint:
+        out.append(fx_new_layer('tint', color=color or '#ff69b4',
+                                intensity=(40 if soft_tint else val),
+                                start=start, end=end,
+                                name='Soft tint' if soft_tint else None))
+    if has_sparkle or has_shooting:
+        out.append(fx_new_layer('shooting' if has_shooting else 'sparkle',
+                                color=color or '#ffe9f5', intensity=val,
+                                start=start, end=end))
+    if has_gradient:
+        out.append(fx_new_layer('gradient', color=color or '#ff4fd8', color2='#7df9ff',
+                                intensity=val, start=start, end=end,
+                                speed=80 if animated else 50))
+    if has_glow:
+        out.append(fx_new_layer('glow', intensity=val, start=start, end=end))
+    if has_vignette:
+        out.append(fx_new_layer('vignette', intensity=val, start=start, end=end))
+    if has_grain:
+        out.append(fx_new_layer('grain', intensity=val, start=start, end=end))
+    if has_vhs:
+        out.append(fx_new_layer('vhs', intensity=val, start=start, end=end))
+    if has_blur:
+        out.append(fx_new_layer('blur', intensity=val, start=start, end=end))
+    if has_sharpen:
+        out.append(fx_new_layer('sharpen', intensity=val, start=start, end=end))
+    if has_sepia:
+        out.append(fx_new_layer('sepia', intensity=val, start=start, end=end))
+    if has_letterbox:
+        out.append(fx_new_layer('letterbox', intensity=val, start=start, end=end))
+    if has_border:
+        out.append(fx_new_layer('border', color=color or '#ff69b4', intensity=val, start=start, end=end))
+    if color and filter_word and not out:
+        out.append(fx_new_layer('tint', color=color or '#ff69b4', intensity=val, start=start, end=end))
+    return out
+
+
+def parse_timecode_text(text, default=None):
+    """'1:23' / '01:02:03' / '83' / '1m23s' -> seconds. None when unparseable."""
+    raw = str(text or '').strip().lower()
+    if not raw:
+        return default
+    if raw in ('whole', 'whole video', 'entire', 'all', 'everywhere'):
+        return default
+    try:
+        if re.fullmatch(r'\d+(?:\.\d+)?', raw):
+            return float(raw)
+        m = re.fullmatch(r'(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:\.\d+)?)', raw)
+        if m:
+            h = int(m.group(1) or 0)
+            return h * 3600.0 + int(m.group(2)) * 60.0 + float(m.group(3))
+        total = 0.0
+        found = False
+        for num, unit in re.findall(r'(\d+(?:\.\d+)?)\s*(h|m|s)', raw):
+            total += float(num) * {'h': 3600.0, 'm': 60.0, 's': 1.0}[unit]
+            found = True
+        if found:
+            return total
+    except Exception:
+        pass
+    return default
+
+
+def format_timecode_short(secs):
+    try:
+        total = max(0, int(round(float(secs))))
+    except Exception:
+        total = 0
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return '%d:%02d:%02d' % (h, m, s)
+    return '%d:%02d' % (m, s)
+
+
+# --------------------------- generated intros -------------------------------
+
+INTRO_STYLES = {
+    'neon':      {
+        'label': 'Neon (pink / cyan)',
+        'bg': ('#120018', '#00243a'), 'bg_mode': 'gradient',
+        'title': '#ffffff', 'accent': '#ff4fd8', 'sub': '#7df9ff', 'shadow': '#000000',
+        'animation': 'fade',
+        'vfx': {'neon_border': True, 'grid': False, 'rgb_split': False, 'sparkles': True,
+                'vignette': True, 'scanlines': False, 'grain': False, 'letterbox': False, 'underline': False},
+        'sfx': 'whoosh_boom',
+    },
+    'minimal':   {
+        'label': 'Minimal Clean',
+        'bg': ('#0b0b0f', '#14141d'), 'bg_mode': 'solid',
+        'title': '#ffffff', 'accent': '#ff69b4', 'sub': '#c9c9d6', 'shadow': '#000000',
+        'animation': 'slide_up',
+        'vfx': {'neon_border': False, 'grid': False, 'rgb_split': False, 'sparkles': False,
+                'vignette': False, 'scanlines': False, 'grain': False, 'letterbox': False, 'underline': True},
+        'sfx': 'chime',
+    },
+    'retro':     {
+        'label': 'Retro Grid',
+        'bg': ('#1a0b2e', '#3d1a5b'), 'bg_mode': 'gradient',
+        'title': '#ffe066', 'accent': '#ff4fd8', 'sub': '#7df9ff', 'shadow': '#120024',
+        'animation': 'slide_up',
+        'vfx': {'neon_border': False, 'grid': True, 'rgb_split': False, 'sparkles': True,
+                'vignette': True, 'scanlines': True, 'grain': True, 'letterbox': False, 'underline': False},
+        'sfx': 'riser',
+    },
+    'glitch':    {
+        'label': 'Glitch / RGB Split',
+        'bg': ('#05050a', '#0a0a16'), 'bg_mode': 'gradient',
+        'title': '#ffffff', 'accent': '#00f0ff', 'sub': '#ff2d55', 'shadow': '#000000',
+        'animation': 'glitch',
+        'vfx': {'neon_border': False, 'grid': False, 'rgb_split': True, 'sparkles': False,
+                'vignette': True, 'scanlines': True, 'grain': True, 'letterbox': False, 'underline': False},
+        'sfx': 'glitch_zap',
+    },
+    'cinematic': {
+        'label': 'Cinematic Gold',
+        'bg': ('#0d0d12', '#1d1c24'), 'bg_mode': 'gradient',
+        'title': '#f4f1e8', 'accent': '#c8a96b', 'sub': '#cfcabf', 'shadow': '#000000',
+        'animation': 'cinematic',
+        'vfx': {'neon_border': False, 'grid': False, 'rgb_split': False, 'sparkles': False,
+                'vignette': True, 'scanlines': False, 'grain': True, 'letterbox': True, 'underline': False},
+        'sfx': 'sub_boom',
+    },
+    'gaming':    {
+        'label': 'Gaming Esports',
+        'bg': ('#090418', '#022a2a'), 'bg_mode': 'gradient',
+        'title': '#00ff88', 'accent': '#00e5ff', 'sub': '#ffffff', 'shadow': '#000000',
+        'animation': 'zoom',
+        'vfx': {'neon_border': True, 'grid': True, 'rgb_split': True, 'sparkles': True,
+                'vignette': True, 'scanlines': False, 'grain': False, 'letterbox': False, 'underline': True},
+        'sfx': 'whoosh_boom',
+    },
+    'tech':      {
+        'label': 'Tech Pulse',
+        'bg': ('#030914', '#082038'), 'bg_mode': 'gradient',
+        'title': '#e6f7ff', 'accent': '#38bdf8', 'sub': '#93c5fd', 'shadow': '#000000',
+        'animation': 'slide_down',
+        'vfx': {'neon_border': True, 'grid': True, 'rgb_split': False, 'sparkles': False,
+                'vignette': True, 'scanlines': True, 'grain': False, 'letterbox': False, 'underline': True},
+        'sfx': 'whoosh',
+    },
+    'sunset':    {
+        'label': 'Sunset Glow',
+        'bg': ('#2b0a28', '#ff6b35'), 'bg_mode': 'gradient',
+        'title': '#fff7ed', 'accent': '#ffd166', 'sub': '#ffe5d9', 'shadow': '#23071d',
+        'animation': 'fade',
+        'vfx': {'neon_border': False, 'grid': False, 'rgb_split': False, 'sparkles': True,
+                'vignette': True, 'scanlines': False, 'grain': False, 'letterbox': False, 'underline': True},
+        'sfx': 'chime',
+    },
+    'twinkling': {
+        'label': 'Twinkling Stars / Sparkle',
+        'bg': ('#070316', '#1c0b3a'), 'bg_mode': 'gradient',
+        'title': '#fffdf5', 'accent': '#ffd6ff', 'sub': '#a8e6ff', 'shadow': '#120024',
+        'animation': 'fade',
+        'vfx': {'neon_border': False, 'grid': False, 'rgb_split': False, 'sparkles': False,
+                'vignette': True, 'scanlines': False, 'grain': False, 'letterbox': False, 'underline': False},
+        'fx_filters': {'sparkle': True, 'shooting': True, 'glow': True},
+        'sfx': 'none',
+    },
+}
+
+INTRO_ANIMATIONS = [
+    ('none',      'None (Static Text)'),
+    ('fade',      'Smooth Fade'),
+    ('slide_up',  'Slide Up'),
+    ('slide_down','Slide Down'),
+    ('zoom',      'Pop / Zoom Reveal'),
+    ('glitch',    'Glitch Burst'),
+    ('cinematic', 'Cinematic Reveal'),
+    ('typewriter','Typewriter'),
+]
+
+INTRO_SFX_PRESETS = [
+    ('none',        'None (Silent)'),
+    ('whoosh_boom', 'Whoosh + Sub Boom'),
+    ('whoosh',      'Cinematic Whoosh'),
+    ('sub_boom',    'Sub Bass Impact'),
+    ('riser',       'Tension Riser'),
+    ('glitch_zap',  'Glitch Zap'),
+    ('chime',       'Bright Shimmer Chime'),
+    ('twinkle',     'Twinkling Stars Sparkle'),
+]
+
+INTRO_LOGO_POSITIONS = [
+    ('above',        'Above Title'),
+    ('below',        'Below Subtitle'),
+    ('top_left',     'Top Left'),
+    ('top_right',    'Top Right'),
+    ('bottom_left',  'Bottom Left'),
+    ('bottom_right', 'Bottom Right'),
+    ('center_bg',    'Center Behind Text'),
+]
+
+
+def intro_output_dir():
+    base = os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA') or tempfile.gettempdir()
+    path = os.path.join(base, 'FastEncodePro', 'intros')
+    try:
+        os.makedirs(path, exist_ok=True)
+    except Exception:
+        path = os.path.join(tempfile.gettempdir(), 'FastEncodePro_intros')
+        try:
+            os.makedirs(path, exist_ok=True)
+        except Exception:
+            pass
+    return path
+
+
+def intro_templates_dir():
+    base = os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA') or tempfile.gettempdir()
+    path = os.path.join(base, 'FastEncodePro', 'intro_templates')
+    try:
+        os.makedirs(path, exist_ok=True)
+    except Exception:
+        path = os.path.join(tempfile.gettempdir(), 'FastEncodePro_intro_templates')
+        try:
+            os.makedirs(path, exist_ok=True)
+        except Exception:
+            pass
+    return path
+
+
+def _safe_template_filename(name):
+    cleaned = ''.join(ch if (ch.isalnum() or ch in ('-', '_', ' ')) else '_' for ch in str(name or '')).strip()
+    return (cleaned or 'template')[:64].replace(' ', '_') + '.json'
+
+
+def load_intro_templates():
+    out = []
+    tdir = intro_templates_dir()
+    try:
+        for fn in sorted(os.listdir(tdir)):
+            if not fn.lower().endswith('.json'):
+                continue
+            fp = os.path.join(tdir, fn)
+            try:
+                with open(fp, 'r', encoding='utf-8') as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    data.setdefault('name', os.path.splitext(fn)[0])
+                    data['_path'] = fp
+                    out.append(data)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
+def save_intro_template(name, spec):
+    clean_name = str(name or '').strip()
+    if not clean_name:
+        raise ValueError('Template name is required.')
+    payload = dict(spec or {})
+    payload.pop('_path', None)
+    payload['name'] = clean_name
+    fp = os.path.join(intro_templates_dir(), _safe_template_filename(clean_name))
+    with open(fp, 'w', encoding='utf-8') as fh:
+        json.dump(payload, fh, indent=2)
+    return fp
+
+
+def delete_intro_template(path):
+    try:
+        if path and os.path.isfile(path):
+            os.remove(path)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+_INTRO_FONTS_CACHE = None
+
+
+def scan_system_fonts(force=False):
+    """Return sorted list of (display_name, file_path) for .ttf/.otf fonts."""
+    global _INTRO_FONTS_CACHE
+    if _INTRO_FONTS_CACHE is not None and not force:
+        return list(_INTRO_FONTS_CACHE)
+    roots = []
+    windir = os.environ.get('WINDIR')
+    if windir:
+        roots.append(os.path.join(windir, 'Fonts'))
+    local_app = os.environ.get('LOCALAPPDATA')
+    if local_app:
+        roots.append(os.path.join(local_app, 'Microsoft', 'Windows', 'Fonts'))
+    roots.extend([
+        '/usr/share/fonts',
+        '/usr/local/share/fonts',
+        os.path.expanduser('~/.fonts'),
+        os.path.expanduser('~/.local/share/fonts'),
+        '/System/Library/Fonts',
+        '/Library/Fonts',
+    ])
+    found = {}
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for fn in filenames:
+                low = fn.lower()
+                if not (low.endswith('.ttf') or low.endswith('.otf')):
+                    continue
+                fp = os.path.join(dirpath, fn)
+                stem = os.path.splitext(fn)[0]
+                label = stem.replace('_', ' ').replace('-', ' ').strip()
+                if label.lower() not in found:
+                    found[label.lower()] = (label, fp)
+            if len(found) > 400:
+                break
+    items = sorted(found.values(), key=lambda pair: pair[0].lower())
+    _INTRO_FONTS_CACHE = items
+    return list(items)
+
+
+def intro_font_file(bold=True):
+    names = (['arialbd.ttf', 'ARIALBD.TTF', 'segoeuib.ttf', 'calibrib.ttf', 'DejaVuSans-Bold.ttf']
+             if bold else ['arial.ttf', 'ARIAL.TTF', 'segoeui.ttf', 'calibri.ttf', 'DejaVuSans.ttf'])
+    roots = []
+    windir = os.environ.get('WINDIR')
+    if windir:
+        roots.append(os.path.join(windir, 'Fonts'))
+    roots.append('/usr/share/fonts/truetype/dejavu')
+    roots.append('/usr/share/fonts')
+    for root in roots:
+        for name in names:
+            p = os.path.join(root, name)
+            if os.path.isfile(p):
+                return p
+    return ''
+
+
+def _ffmpeg_filter_path(path):
+    p = str(path or '').replace('\\', '/').replace(':', '\\:')
+    return "'" + p + "'"
+
+
+def _intro_title_size(title, width, height, scale=1.0):
+    n = max(1, len(str(title or '')))
+    w = max(64.0, float(width or 1920))
+    h = max(64.0, float(height or 1080))
+    # Approximate width per glyph so long titles fit cleanly at scale=1.0
+    size = w * 0.86 / max(4.0, n * 0.56)
+    base = max(h * 0.035, min(h * 0.22, size))
+    try:
+        sc = max(0.4, min(2.0, float(scale or 1.0)))
+    except Exception:
+        sc = 1.0
+    # Shared width cap applied identically in preview AND final FFmpeg export
+    # so increasing Title Size never silently freezes in preview while exploding on export.
+    max_by_width = (w * 0.90) / max(1.0, n * 0.54)
+    desired = base * sc
+    capped = min(desired, max_by_width, h * 0.36)
+    return max(10, int(round(max(h * 0.025, capped))))
+
+
+def _intro_alpha(duration, fade_in, fade_out):
+    d = max(0.2, float(duration))
+    fi = max(0.01, min(float(fade_in), d / 2.0))
+    fo = max(0.01, min(float(fade_out), d / 2.0))
+    return ("if(lt(t,%.3f),t/%.3f,if(lt(t,%.3f),1,max(0,(%.3f-t)/%.3f)))" %
+            (fi, fi, d - fo, d, fo))
+
+
+def build_intro_sfx_filter(preset, duration, volume_db=0.0, offset_sec=0.0, fade_in=0.05, fade_out=0.6):
+    """Build an FFmpeg audio lavfi filter expression for built-in synth SFX."""
+    dur = max(0.5, min(30.0, float(duration or 5.0)))
+    p = str(preset or 'none').lower()
+    if p == 'none':
+        return ''
+    if p == 'whoosh':
+        base = ("anoisesrc=d=%.3f:c=pink:r=48000:a=0.55,"
+                "bandpass=f=680:width_type=o:w=2.4,"
+                "tremolo=f=%.3f:d=0.6" % (dur, 0.5 / max(0.5, dur)))
+    elif p == 'sub_boom':
+        base = ("aevalsrc='0.75*sin(2*PI*(110*exp(-2.8*t)+34)*t)*exp(-1.15*t)"
+                "+0.18*sin(2*PI*55*t)*exp(-0.8*t)':d=%.3f:s=48000" % dur)
+    elif p == 'riser':
+        base = ("aevalsrc='0.40*sin(2*PI*(90+420*pow(t/%.3f,2.2))*t)"
+                "*min(1,t/%.3f)':d=%.3f:s=48000" % (dur, max(0.4, dur * 0.85), dur))
+    elif p == 'glitch_zap':
+        base = ("aevalsrc='0.45*sin(2*PI*(220+900*abs(sin(38*t)))*t)"
+                "*if(lt(mod(t,0.22),0.14),1,0.15)*exp(-0.9*t)':d=%.3f:s=48000" % dur)
+    elif p == 'chime':
+        base = ("aevalsrc='0.28*(sin(2*PI*523.25*t)+0.7*sin(2*PI*659.25*t)"
+                "+0.55*sin(2*PI*783.99*t)+0.4*sin(2*PI*1046.5*t))*exp(-1.1*t)':d=%.3f:s=48000" % dur)
+    elif p == 'twinkle':
+        base = ("aevalsrc='0.22*(sin(2*PI*1046.5*t)*if(gt(t,0.0),exp(-3.2*(t-0.0)),0)"
+                "+sin(2*PI*1318.5*t)*if(gt(t,0.16),exp(-3.2*(t-0.16)),0)"
+                "+sin(2*PI*1568.0*t)*if(gt(t,0.32),exp(-3.0*(t-0.32)),0)"
+                "+sin(2*PI*2093.0*t)*if(gt(t,0.48),exp(-2.6*(t-0.48)),0)"
+                "+sin(2*PI*2637.0*t)*if(gt(t,0.70),exp(-2.4*(t-0.70)),0)"
+                "+0.65*sin(2*PI*1975.5*t)*if(gt(t,1.05),exp(-2.5*(t-1.05)),0)"
+                "+0.55*sin(2*PI*3136.0*t)*if(gt(t,1.35),exp(-2.6*(t-1.35)),0))"
+                "*(0.85+0.15*sin(2*PI*9.0*t))':d=%.3f:s=48000" % dur)
+    elif p == 'whoosh_boom':
+        hit_t = min(max(0.25, dur * 0.22), 1.2)
+        base = ("aevalsrc='0.65*sin(2*PI*(120*exp(-3.0*max(0,t-%.3f))+36)*max(0,t-%.3f))"
+                "*if(gt(t,%.3f),exp(-1.1*(t-%.3f)),0)"
+                "+0.22*(random(0)*2-1)*exp(-3.5*abs(t-%.3f))':d=%.3f:s=48000"
+                % (hit_t, hit_t, hit_t, hit_t, hit_t, dur))
+    else:
+        return ''
+    fi = max(0.01, min(float(fade_in or 0.05), dur * 0.45))
+    fo = max(0.01, min(float(fade_out or 0.5), dur * 0.45))
+    off_ms = max(0, int(float(offset_sec or 0.0) * 1000))
+    vol_db = max(-36.0, min(12.0, float(volume_db or 0.0)))
+    chain = base + ",aformat=sample_rates=48000"
+    chain += ",afade=t=in:st=0:d=%.3f,afade=t=out:st=%.3f:d=%.3f" % (fi, max(0.0, dur - fo), fo)
+    if off_ms > 0:
+        chain += ",adelay=%d|%d" % (off_ms, off_ms)
+    if abs(vol_db) > 0.05:
+        chain += ",volume=%.2fdB" % vol_db
+    return chain
+
+
+def render_intro_sfx_preview(preset, duration, dest_wav, volume_db=0.0, offset_sec=0.0):
+    """Render a short WAV preview of a built-in synth SFX preset."""
+    flt = build_intro_sfx_filter(preset, duration, volume_db=volume_db, offset_sec=offset_sec)
+    if not flt:
+        return False, 'No SFX selected'
+    cmd = ['ffmpeg', '-y', '-hide_banner', '-v', 'error',
+           '-f', 'lavfi', '-i', flt,
+           '-t', '%.3f' % max(0.5, min(12.0, float(duration or 5.0))),
+           '-c:a', 'pcm_s16le', dest_wav]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
+                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        if res.returncode != 0 or not os.path.isfile(dest_wav):
+            err = (res.stderr or '').strip().splitlines()
+            return False, (err[-1] if err else 'SFX preview failed')
+        return True, dest_wav
+    except Exception as exc:
+        return False, str(exc)
+
+
+def render_intro_video(spec, dest_path, log=None):
+    """Render a customizable Intro Studio video with FFmpeg. Returns (ok, message)."""
+    spec = spec or {}
+    temp_files = []
+    try:
+        dur = max(1.0, min(30.0, float(spec.get('duration', 5.0) or 5.0)))
+        width = int(spec.get('width', 1920) or 1920)
+        height = int(spec.get('height', 1080) or 1080)
+        width -= width % 2
+        height -= height % 2
+        width = max(320, min(width, 3840))
+        height = max(240, min(height, 2160))
+        fps = float(spec.get('fps', 60.0) or 60.0)
+        if fps < 1 or fps > 240:
+            fps = 60.0
+        style_key = str(spec.get('style') or 'neon').lower()
+        style = INTRO_STYLES.get(style_key, INTRO_STYLES['neon'])
+
+        title = str(spec.get('title') or 'Welcome back').strip()[:80] or 'Welcome back'
+        subtitle = str(spec.get('subtitle') or '').strip()[:90]
+        tagline = str(spec.get('tagline') or '').strip()[:90]
+
+        accent = fx_clean_color(spec.get('accent'), style['accent'])
+        title_color = fx_clean_color(spec.get('color'), style['title'])
+        sub_color = fx_clean_color(spec.get('sub_color'), style['sub'])
+        shadow_color = fx_clean_color(spec.get('shadow_color'), style.get('shadow', '#000000'))
+        bg_mode = str(spec.get('bg_mode') or ('media' if spec.get('image') else style.get('bg_mode', 'gradient'))).lower()
+        bg_c0 = fx_clean_color(spec.get('bg_color1'), style['bg'][0])
+        bg_c1 = fx_clean_color(spec.get('bg_color2'), style['bg'][1])
+        try:
+            bg_speed = max(0.0, min(0.25, float(spec.get('bg_speed', 0.04) or 0.04)))
+        except Exception:
+            bg_speed = 0.04
+        try:
+            bg_blur = max(0, min(60, int(spec.get('bg_blur', 18) if spec.get('bg_blur') is not None else 18)))
+        except Exception:
+            bg_blur = 18
+        try:
+            bg_dim = max(0.0, min(0.85, float(spec.get('bg_dim', 0.25) if spec.get('bg_dim') is not None else 0.25)))
+        except Exception:
+            bg_dim = 0.25
+        ken_burns = bool(spec.get('ken_burns', False))
+        image_path = str(spec.get('image') or '')
+        logo_path = str(spec.get('logo_path') or '')
+        logo_pos = str(spec.get('logo_pos') or 'above').lower()
+        try:
+            logo_scale = max(0.05, min(0.65, float(spec.get('logo_scale', 0.18) or 0.18)))
+        except Exception:
+            logo_scale = 0.18
+
+        anim = str(spec.get('animation') or style.get('animation', 'fade')).lower()
+        align = str(spec.get('align') or 'center').lower()
+        try:
+            title_scale = max(0.5, min(1.8, float(spec.get('title_scale', 1.0) or 1.0)))
+        except Exception:
+            title_scale = 1.0
+        try:
+            sub_scale = max(0.5, min(1.8, float(spec.get('sub_scale', 1.0) or 1.0)))
+        except Exception:
+            sub_scale = 1.0
+        try:
+            tag_scale = max(0.5, min(2.2, float(spec.get('tagline_scale', 1.0) or 1.0)))
+        except Exception:
+            tag_scale = 1.0
+        try:
+            outline_w = max(0, min(16, int(spec.get('outline_w', 3) if spec.get('outline_w') is not None else 3)))
+        except Exception:
+            outline_w = 3
+        try:
+            text_y_off = max(-0.35, min(0.35, float(spec.get('text_y_offset', 0.0) or 0.0)))
+        except Exception:
+            text_y_off = 0.0
+
+        vfx_defaults = dict(style.get('vfx', {}))
+        vfx_in = spec.get('vfx') if isinstance(spec.get('vfx'), dict) else {}
+        vfx = {
+            'neon_border': bool(vfx_in.get('neon_border', vfx_defaults.get('neon_border', False))),
+            'grid':        bool(vfx_in.get('grid', vfx_defaults.get('grid', False))),
+            'rgb_split':   bool(vfx_in.get('rgb_split', vfx_defaults.get('rgb_split', style_key == 'glitch'))),
+            'sparkles':    bool(vfx_in.get('sparkles', vfx_defaults.get('sparkles', False))),
+            'vignette':    bool(vfx_in.get('vignette', vfx_defaults.get('vignette', False))),
+            'scanlines':   bool(vfx_in.get('scanlines', vfx_defaults.get('scanlines', False))),
+            'grain':       bool(vfx_in.get('grain', vfx_defaults.get('grain', False))),
+            'letterbox':   bool(vfx_in.get('letterbox', vfx_defaults.get('letterbox', style_key == 'cinematic'))),
+            'underline':   bool(vfx_in.get('underline', vfx_defaults.get('underline', style_key == 'minimal'))),
+        }
+
+        bold_font = str(spec.get('title_font') or '')
+        if not (bold_font and os.path.isfile(bold_font)):
+            bold_font = intro_font_file(True)
+        regular_font = str(spec.get('sub_font') or '')
+        if not (regular_font and os.path.isfile(regular_font)):
+            regular_font = intro_font_file(False) or bold_font
+
+        audio_mode = str(spec.get('audio_mode') or 'none').lower()
+        sfx_preset = str(spec.get('sfx_preset') or 'none').lower()
+        audio_path = str(spec.get('audio_path') or '')
+        try:
+            audio_vol_db = max(-36.0, min(12.0, float(spec.get('audio_volume_db', 0.0) or 0.0)))
+        except Exception:
+            audio_vol_db = 0.0
+        try:
+            audio_offset = max(0.0, min(dur - 0.1, float(spec.get('audio_offset', 0.0) or 0.0)))
+        except Exception:
+            audio_offset = 0.0
+        try:
+            audio_fade_in = max(0.01, min(dur * 0.45, float(spec.get('audio_fade_in', 0.08) or 0.08)))
+        except Exception:
+            audio_fade_in = 0.08
+        try:
+            audio_fade_out = max(0.01, min(dur * 0.45, float(spec.get('audio_fade_out', 0.6) or 0.6)))
+        except Exception:
+            audio_fade_out = 0.6
+
+        def _make_text_file(prefix, value):
+            fd, p = tempfile.mkstemp(prefix=prefix, suffix='.txt')
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='') as fh:
+                fh.write(str(value).replace('\r', ' ').replace('\n', ' '))
+            temp_files.append(p)
+            return p
+
+        title_file = _make_text_file('fep_intro_title_', title)
+        subtitle_file = _make_text_file('fep_intro_sub_', subtitle) if subtitle else None
+        tagline_file = _make_text_file('fep_intro_tag_', tagline) if tagline else None
+
+        cmd = ['ffmpeg', '-y', '-hide_banner', '-v', 'error']
+        input_idx = 0
+        chains = []
+
+        use_media_bg = (bg_mode == 'media') and image_path and os.path.isfile(image_path)
+        if use_media_bg:
+            _is_image = os.path.splitext(image_path)[1].lower() in (
+                '.png', '.jpg', '.jpeg', '.bmp', '.webp', '.tif', '.tiff', '.gif')
+            if _is_image:
+                cmd += ['-loop', '1', '-t', '%.3f' % dur, '-i', image_path]
+            else:
+                cmd += ['-ss', '0', '-t', '%.3f' % dur, '-i', image_path]
+            bg_idx = input_idx
+            input_idx += 1
+            bg_parts = ['[%d:v]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d' %
+                        (bg_idx, width, height, width, height)]
+            if ken_burns and _is_image:
+                frames = max(1, int(dur * fps))
+                bg_parts.append("zoompan=z='min(1.0+0.12*on/%d,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=%dx%d:fps=%g"
+                                % (frames, width, height, fps))
+            if bg_blur > 0:
+                bg_parts.append('gblur=sigma=%d:steps=2' % bg_blur)
+            if bg_dim > 0.01:
+                bg_parts.append('eq=brightness=-%.2f' % min(0.65, bg_dim * 0.75))
+            bg_parts.append('setsar=1,format=yuv420p[bg]')
+            chains.append(','.join(bg_parts))
+        elif bg_mode == 'solid':
+            chains.append('color=c=%s:s=%dx%d:d=%.3f:r=%g,format=yuv420p[bg]' %
+                          (bg_c0, width, height, dur, fps))
+        else:
+            chains.append('gradients=s=%dx%d:c0=%s:c1=%s:x0=0:y0=0:x1=%d:y1=%d:'
+                          'speed=%.3f:duration=%.3f:r=%g,format=yuv420p[bg]' %
+                          (width, height, bg_c0, bg_c1, width, height, bg_speed, dur, fps))
+
+        logo_idx = None
+        if logo_path and os.path.isfile(logo_path):
+            cmd += ['-loop', '1', '-t', '%.3f' % dur, '-i', logo_path]
+            logo_idx = input_idx
+            input_idx += 1
+
+        audio_map = None
+        if audio_mode == 'sfx' and sfx_preset != 'none':
+            sfx_flt = build_intro_sfx_filter(
+                sfx_preset, dur, volume_db=audio_vol_db,
+                offset_sec=audio_offset, fade_in=audio_fade_in, fade_out=audio_fade_out)
+            if sfx_flt:
+                cmd += ['-f', 'lavfi', '-t', '%.3f' % dur, '-i', sfx_flt]
+                audio_map = '%d:a' % input_idx
+                input_idx += 1
+        elif audio_mode == 'file' and audio_path and os.path.isfile(audio_path):
+            cmd += ['-i', audio_path]
+            a_idx = input_idx
+            input_idx += 1
+            off_ms = max(0, int(audio_offset * 1000))
+            a_chain = '[%d:a]atrim=0:%.3f,asetpts=PTS-STARTPTS' % (a_idx, dur)
+            if off_ms > 0:
+                a_chain += ',adelay=%d|%d' % (off_ms, off_ms)
+            a_chain += ',afade=t=in:st=0:d=%.3f,afade=t=out:st=%.3f:d=%.3f' % (
+                audio_fade_in, max(0.0, dur - audio_fade_out), audio_fade_out)
+            if abs(audio_vol_db) > 0.05:
+                a_chain += ',volume=%.2fdB' % audio_vol_db
+            a_chain += ',apad=whole_dur=%.3f[aout]' % dur
+            chains.append(a_chain)
+            audio_map = '[aout]'
+
+        cur = '[bg]'
+        n = 0
+
+        def _add(filt):
+            nonlocal cur, n
+            out = '[ist%d]' % n
+            chains.append('%s%s%s' % (cur, filt, out))
+            cur = out
+            n += 1
+
+        # Prefer interactive dragged FX area rect [nx, ny, nw, nh] if present (matches FX Studio)
+        _raw_fx_rect = spec.get('fx_area_rect')
+        if isinstance(_raw_fx_rect, (list, tuple)) and len(_raw_fx_rect) == 4:
+            try:
+                _rx, _ry, _rw, _rh = [float(v) for v in _raw_fx_rect]
+                _rx = max(0.0, min(0.95, _rx))
+                _ry = max(0.0, min(0.95, _ry))
+                _rw = max(0.05, min(1.0 - _rx, _rw))
+                _rh = max(0.05, min(1.0 - _ry, _rh))
+                _intro_fx_area = (_rx, _ry, _rw, _rh)
+            except Exception:
+                _intro_fx_area = None
+        else:
+            _intro_fx_area = None
+        # Compute normalized FX Studio crop/area rect (x, y, w, h)
+        _fx_crop_region = str(spec.get('fx_crop_region') or 'full').lower()
+        try:
+            _fx_area_pct = max(0.20, min(1.0, float(spec.get('fx_area_pct', 100) or 100) / 100.0))
+        except Exception:
+            _fx_area_pct = 1.0
+        try:
+            _fx_crop_tb = max(0.0, min(0.45, float(spec.get('fx_crop_tb_pct', 0) or 0) / 100.0))
+        except Exception:
+            _fx_crop_tb = 0.0
+        if _intro_fx_area is not None:
+            pass
+        elif _fx_crop_region == 'full' and _fx_area_pct >= 0.99 and _fx_crop_tb <= 0.005:
+            _intro_fx_area = None
+        elif _fx_crop_region == 'top':
+            _intro_fx_area = (0.0, _fx_crop_tb, 1.0, max(0.10, _fx_area_pct * 0.5))
+        elif _fx_crop_region == 'bottom':
+            _h = max(0.10, _fx_area_pct * 0.5)
+            _intro_fx_area = (0.0, max(0.0, 1.0 - _h - _fx_crop_tb), 1.0, _h)
+        elif _fx_crop_region == 'left':
+            _intro_fx_area = (0.0, _fx_crop_tb, max(0.10, _fx_area_pct * 0.5), max(0.10, 1.0 - 2 * _fx_crop_tb))
+        elif _fx_crop_region == 'right':
+            _w = max(0.10, _fx_area_pct * 0.5)
+            _intro_fx_area = (1.0 - _w, _fx_crop_tb, _w, max(0.10, 1.0 - 2 * _fx_crop_tb))
+        else:
+            _w = _fx_area_pct
+            _h = max(0.10, _fx_area_pct * (1.0 - 2 * _fx_crop_tb))
+            _intro_fx_area = ((1.0 - _w) / 2.0, (1.0 - _h) / 2.0, _w, _h)
+
+        # Background / frame VFX
+        if vfx['grid']:
+            _add('drawgrid=w=%d:h=%d:t=1:c=%s@0.18' %
+                 (max(24, width // 32), max(24, height // 18), accent))
+        _fx_pre_in = spec.get('fx_filters') if isinstance(spec.get('fx_filters'), dict) else {}
+        _fx_pre_def = dict(style.get('fx_filters', {}))
+        if vfx['sparkles'] and not bool(_fx_pre_in.get('sparkle', _fx_pre_def.get('sparkle', False))):
+            _add('format=gbrp')
+            _vs_layer = {
+                'id': 9103, 'preset': 'sparkle', 'color': accent,
+                'intensity': 55, 'speed': 50, 'pink': 15,
+                'area': _intro_fx_area, 'holes': [],
+            }
+            _vs_parts, _vs_out = _fx_sparkle_parts(
+                cur, _vs_layer, width, height, fps, dur,
+                work_fmt='gbrp', tag=9103, enable='', faces=None, streaks=False)
+            chains.extend(_vs_parts)
+            cur = _vs_out
+            _add('format=yuv420p')
+        if vfx['scanlines']:
+            _add('drawgrid=w=0:h=%d:t=1:c=black@0.22' % max(4, height // 140))
+        if vfx['grain']:
+            _add('noise=alls=7:allf=t')
+        if vfx['vignette']:
+            _add('vignette=angle=PI/4')
+        if vfx['neon_border']:
+            _add('drawbox=x=0:y=0:w=iw:h=ih:color=%s@0.45:t=%d' % (accent, max(3, width // 360)))
+
+        # ---- FX Studio filter layers merged into Intro Studio ----
+        fx_in = spec.get('fx_filters') if isinstance(spec.get('fx_filters'), dict) else {}
+        fx_def = dict(style.get('fx_filters', {}))
+        try:
+            fx_int = max(0.05, min(1.0, float(spec.get('fx_intensity', 60) or 60) / 100.0))
+        except Exception:
+            fx_int = 0.6
+
+        def _fx_on(k):
+            return bool(fx_in.get(k, fx_def.get(k, False)))
+
+        if _fx_on('tint'):
+            _add('drawbox=x=0:y=0:w=iw:h=ih:color=%s@%.2f:t=fill' % (accent, min(0.45, 0.35 * fx_int)))
+        if _fx_on('sparkle') or _fx_on('shooting'):
+            # Reuse the EXACT FX Studio starfield & shooting stars generator (_fx_sparkle_parts)
+            _add('format=gbrp')
+            _fx_pct = int(round(fx_int * 100))
+            if _fx_on('sparkle'):
+                _sp_layer = {
+                    'id': 9101, 'preset': 'sparkle', 'color': accent,
+                    'intensity': _fx_pct, 'speed': 55, 'pink': 25,
+                    'area': _intro_fx_area, 'holes': [],
+                }
+                _sp_parts, _sp_out = _fx_sparkle_parts(
+                    cur, _sp_layer, width, height, fps, dur,
+                    work_fmt='gbrp', tag=9101, enable='', faces=None, streaks=False)
+                chains.extend(_sp_parts)
+                cur = _sp_out
+            if _fx_on('shooting'):
+                _sh_layer = {
+                    'id': 9102, 'preset': 'shooting', 'color': accent,
+                    'intensity': _fx_pct, 'speed': 60, 'pink': 15,
+                    'area': _intro_fx_area, 'holes': [],
+                }
+                _sh_parts, _sh_out = _fx_sparkle_parts(
+                    cur, _sh_layer, width, height, fps, dur,
+                    work_fmt='gbrp', tag=9102, enable='', faces=None, streaks=True)
+                chains.extend(_sh_parts)
+                cur = _sh_out
+            _add('format=yuv420p')
+        if _fx_on('glow'):
+            _add('eq=brightness=%.2f:saturation=%.2f' % (0.06 * fx_int, 1.0 + 0.35 * fx_int))
+        if _fx_on('blur'):
+            _add('gblur=sigma=%.1f:steps=2' % max(1.0, 10.0 * fx_int))
+        if _fx_on('pixelate'):
+            pw = max(24, int(width / (4 + 28 * fx_int)))
+            ph = max(18, int(height / (4 + 28 * fx_int)))
+            _add('scale=%d:%d:flags=neighbor,scale=%d:%d:flags=neighbor' % (pw, ph, width, height))
+        if _fx_on('sharpen'):
+            _add('unsharp=5:5:%.2f:5:5:0.0' % (0.8 + 1.4 * fx_int))
+        if _fx_on('vhs'):
+            _add('chromashift=cbh=%d:crh=%d' % (max(1, int(4 * fx_int)), -max(1, int(4 * fx_int))))
+            _add('noise=alls=%d:allf=t' % max(4, int(14 * fx_int)))
+        if _fx_on('border'):
+            _add('drawbox=x=12:y=12:w=iw-24:h=ih-24:color=%s@0.85:t=%d' % (accent, max(3, int(width / 220 * fx_int))))
+        if _fx_on('sepia'):
+            _add('colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131')
+        if _fx_on('bw'):
+            _add('hue=s=0')
+
+        # Logo overlay
+        if logo_idx is not None:
+            lw = max(48, int(min(width, height) * logo_scale))
+            l_out = '[lgscl%d]' % n
+            chains.append('[%d:v]scale=%d:-1:force_original_aspect_ratio=decrease,format=rgba%s' %
+                          (logo_idx, lw, l_out))
+            margin = max(20, int(min(width, height) * 0.045))
+            pos_map = {
+                'above':        ('(W-w)/2', 'H*0.26-h/2'),
+                'below':        ('(W-w)/2', 'H*0.76-h/2'),
+                'top_left':     ('%d' % margin, '%d' % margin),
+                'top_right':    ('W-w-%d' % margin, '%d' % margin),
+                'bottom_left':  ('%d' % margin, 'H-h-%d' % margin),
+                'bottom_right': ('W-w-%d' % margin, 'H-h-%d' % margin),
+                'center_bg':    ('(W-w)/2', '(H-h)/2'),
+            }
+            lx, ly = pos_map.get(logo_pos, pos_map['above'])
+            ov_out = '[ist%d]' % n
+            chains.append('%s%soverlay=x=%s:y=%s:shortest=1%s' % (cur, l_out, lx, ly, ov_out))
+            cur = ov_out
+            n += 1
+
+        # Text placement & animation math
+        title_size = _intro_title_size(title, width, height, scale=title_scale)
+        sub_size = max(14, int(title_size * 0.34 * sub_scale))
+        alpha_main = '1' if anim == 'none' else _intro_alpha(dur, min(0.45, dur / 4.0), min(0.5, dur / 4.0))
+        font_arg = ("fontfile=%s:" % _ffmpeg_filter_path(bold_font)) if bold_font else ''
+        regular_arg = ("fontfile=%s:" % _ffmpeg_filter_path(regular_font)) if regular_font else ''
+        title_arg = "textfile=%s:" % _ffmpeg_filter_path(title_file)
+
+        margin_x = max(36, int(width * 0.07))
+        if align == 'left':
+            base_x = '%d' % margin_x
+        elif align == 'right':
+            base_x = 'w-text_w-%d' % margin_x
+        else:
+            base_x = '(w-text_w)/2'
+
+        y_shift = int(height * text_y_off)
+        if logo_idx is not None and logo_pos == 'above':
+            y_shift += int(height * 0.06)
+        base_y_num = -max(10, int(height * 0.045)) + y_shift
+        base_y = '(h-text_h)/2+(%d)' % base_y_num
+
+        if anim == 'slide_up':
+            title_y = '%s+max(0,1-t/0.65)*%d' % (base_y, int(height * 0.14))
+            title_x = base_x
+            eff_size_expr = '%d' % title_size
+        elif anim == 'slide_down':
+            title_y = '%s-max(0,1-t/0.65)*%d' % (base_y, int(height * 0.14))
+            title_x = base_x
+            eff_size_expr = '%d' % title_size
+        elif anim == 'zoom':
+            title_y = base_y
+            title_x = base_x
+            eff_size_expr = '%d*(0.72+0.28*min(1,t/0.55))' % title_size
+        elif anim == 'glitch':
+            title_y = base_y
+            title_x = "%s+if(lt(t,0.9),8*sin(t*52),2*sin(t*18))" % base_x
+            eff_size_expr = '%d' % title_size
+        elif anim == 'cinematic':
+            title_y = '%s+max(0,1-t/0.9)*%d' % (base_y, int(height * 0.04))
+            title_x = base_x
+            eff_size_expr = '%d*(0.92+0.08*min(1,t/%.2f))' % (title_size, dur)
+        else:
+            title_y = base_y
+            title_x = base_x
+            eff_size_expr = '%d' % title_size
+
+        # RGB glitch split layers
+        if vfx['rgb_split'] or anim == 'glitch':
+            jit = "3*sin(t*21)"
+            _add("drawtext=%s%sexpansion=none:fontcolor=#ff2d55@0.8:fontsize='%s':borderw=0:x='%s-5+%s':y='%s':alpha='%s'" %
+                 (font_arg, title_arg, eff_size_expr, title_x, jit, title_y, alpha_main))
+            _add("drawtext=%s%sexpansion=none:fontcolor=#00f0ff@0.8:fontsize='%s':borderw=0:x='%s+5-%s':y='%s':alpha='%s'" %
+                 (font_arg, title_arg, eff_size_expr, title_x, jit, title_y, alpha_main))
+
+        # Main title with shadow + outline
+        sh_off = max(2, title_size // 28)
+        _add("drawtext=%s%sexpansion=none:fontcolor=%s:fontsize='%s':borderw=%d:bordercolor=%s:"
+             "shadowcolor=%s@0.75:shadowx=%d:shadowy=%d:x='%s':y='%s':alpha='%s'" %
+             (font_arg, title_arg, title_color, eff_size_expr, outline_w, accent,
+              shadow_color, sh_off, sh_off, title_x, title_y, alpha_main))
+
+        if vfx['underline']:
+            line_w = max(80, int(width * 0.22))
+            if align == 'left':
+                lx_expr = '%d' % margin_x
+            elif align == 'right':
+                lx_expr = 'iw-%d-%d' % (line_w, margin_x)
+            else:
+                lx_expr = '(iw-%d)/2' % line_w
+            _add("drawbox=x=%s:y=(ih/2)+%d:w=%d:h=%d:color=%s@0.95:t=fill" %
+                 (lx_expr, int(height * 0.065) + y_shift, line_w, max(3, height // 240), accent))
+
+        if subtitle_file:
+            sub_alpha = '1' if anim == 'none' else _intro_alpha(max(0.3, dur - 0.35), min(0.5, dur / 4.0), min(0.4, dur / 4.0))
+            sub_y_num = max(8, int(height * 0.088)) + y_shift
+            sub_y = '(h-text_h)/2+(%d)' % sub_y_num
+            sub_arg = "textfile=%s:" % _ffmpeg_filter_path(subtitle_file)
+            _add("drawtext=%s%sexpansion=none:fontcolor=%s:fontsize=%d:shadowcolor=%s@0.65:shadowx=2:shadowy=2:"
+                 "x=%s:y=%s:alpha='%s'" %
+                 (regular_arg, sub_arg, sub_color, sub_size, shadow_color, base_x, sub_y, sub_alpha))
+
+        if tagline_file:
+            tag_size = max(12, int(sub_size * 0.90 * tag_scale))
+            tag_y_num = max(24, int(height * 0.148)) + y_shift
+            tag_y = '(h-text_h)/2+(%d)' % tag_y_num
+            tag_arg = "textfile=%s:" % _ffmpeg_filter_path(tagline_file)
+            _add("drawtext=%s%sexpansion=none:fontcolor=%s@0.85:fontsize=%d:x=%s:y=%s:alpha='%s'" %
+                 (regular_arg, tag_arg, accent, tag_size, base_x, tag_y, alpha_main))
+
+        if vfx['letterbox']:
+            bar = max(8, int(height * 0.095))
+            _add('drawbox=x=0:y=0:w=iw:h=%d:color=black:t=fill,drawbox=x=0:y=ih-%d:w=iw:h=%d:color=black:t=fill' %
+                 (bar, bar, bar))
+
+        chains.append('%ssetsar=1,format=yuv420p[out]' % cur)
+        cmd += ['-filter_complex', ';'.join(chains), '-map', '[out]']
+        if audio_map:
+            cmd += ['-map', audio_map, '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-shortest']
+        else:
+            cmd += ['-an']
+        _base_cmd = list(cmd) + ['-r', ('%g' % fps), '-t', ('%.3f' % dur)]
+        # Match the user's export dialog quality: HEVC NVENC P7 lossless QP 0.
+        # Fall back cleanly to lossless libx264 (slow, CRF 0) if NVENC is unavailable.
+        _enc_attempts = [
+            (['-c:v', 'hevc_nvenc', '-preset', 'p7', '-tune', 'lossless',
+              '-rc', 'constqp', '-qp', '0', '-pix_fmt', 'yuv420p',
+              '-movflags', '+faststart', dest_path], 'hevc_nvenc p7 lossless QP 0'),
+            (['-c:v', 'libx264', '-preset', 'slow', '-crf', '0',
+              '-pix_fmt', 'yuv420p', '-movflags', '+faststart', dest_path], 'libx264 slow lossless CRF 0'),
+        ]
+        res = None
+        for _vargs, _label in _enc_attempts:
+            cmd = _base_cmd + _vargs
+            if log:
+                try:
+                    log('Intro render (%s): %s' % (_label, ' '.join(cmd)))
+                except Exception:
+                    pass
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            if res.returncode == 0 and os.path.isfile(dest_path) and os.path.getsize(dest_path) >= 1024:
+                break
+        if res is None or res.returncode != 0 or not os.path.isfile(dest_path) or os.path.getsize(dest_path) < 1024:
+            err = (res.stderr or '').strip().splitlines()
+            return False, ('FFmpeg intro render failed: ' + (err[-1] if err else 'unknown error'))
+        # Save sidecar spec JSON so users can reopen/re-edit later
+        try:
+            with open(dest_path + '.intro.json', 'w', encoding='utf-8') as fh:
+                json.dump(spec, fh, indent=2)
+        except Exception:
+            pass
+        return True, dest_path
+    except Exception as exc:
+        return False, 'Intro render failed: %s' % exc
+    finally:
+        for _p in temp_files:
+            try:
+                if _p and os.path.exists(_p):
+                    os.remove(_p)
+            except Exception:
+                pass
+
+
+# ------------------------- retry / death scanner ----------------------------
+
+def probe_duration_seconds(file_path):
+    try:
+        res = subprocess.run(
+            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+             '-of', 'default=noprint_wrappers=1:nokey=1', file_path],
+            capture_output=True, text=True, timeout=20,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        return max(0.0, float((res.stdout or '0').strip()))
+    except Exception:
+        return 0.0
+
+
+def probe_video_size(file_path):
+    try:
+        res = subprocess.run(
+            ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+             '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', file_path],
+            capture_output=True, text=True, timeout=20,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        parts = (res.stdout or '').strip().split('x')
+        if len(parts) >= 2:
+            w, h = int(parts[0]), int(parts[1])
+            if w > 0 and h > 0:
+                return w, h
+    except Exception:
+        pass
+    return None
+
+
+def scan_retry_candidates(file_path, still_noise=0.0035, min_still=2.2, thorough=False,
+                          include_silence=False, include_deaths=True, progress=None, cancel=None, log=None):
+    """Find still/low-motion spans that commonly contain death screens, menus
+    and loading screens (plus optional silent stretches), for review.
+
+    Analyzes at 2 fps (4 fps in thorough mode). The decode pass is measured at
+    ~290x realtime on a 720p recording, so six hours of footage scans in a few
+    minutes; freezedetect needs regular frame timings, so every frame is
+    decoded rather than relying on sparse keyframes. Returns candidate dicts
+    sorted by start time.
+    """
+    duration = probe_duration_seconds(file_path)
+    freezes = []
+    silences = []
+    current = None
+
+    def _cancelled():
+        try:
+            return bool(cancel and cancel())
+        except Exception:
+            return False
+
+    def _pct(value, lo, hi):
+        if progress is not None:
+            try:
+                progress(max(lo, min(hi, lo + (hi - lo) * value / 100.0)))
+            except Exception:
+                pass
+
+    # --- pass 1: still spans (with GPU decode fallback) ----------------------
+    vf = 'fps=%d,scale=320:-2,freezedetect=n=%.4f:d=%.2f' % (
+        4 if thorough else 2, max(0.0001, still_noise), max(0.5, min_still))
+
+    def _run_freeze_scan(use_cuda):
+        nonlocal current
+        current = None
+        found = []
+        cmd = ['ffmpeg', '-y', '-nostdin', '-hide_banner', '-nostats', '-loglevel', 'info']
+        if use_cuda:
+            cmd += ['-hwaccel', 'cuda']
+        cmd += ['-progress', 'pipe:2', '-i', file_path, '-an', '-vf', vf, '-f', 'null', '-']
+        p = None
+        rc = -1
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                 text=True, encoding='utf-8', errors='replace', bufsize=1,
+                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            for line in iter(p.stderr.readline, ''):
+                if _cancelled():
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                    break
+                low = (line or '').strip().lower()
+                if 'freeze_start:' in low:
+                    try:
+                        current = float(low.split('freeze_start:')[1].strip())
+                    except Exception:
+                        current = None
+                elif 'freeze_end:' in low:
+                    try:
+                        end = float(low.split('freeze_end:')[1].strip())
+                        if current is not None and end > current:
+                            found.append((current, end))
+                    except Exception:
+                        pass
+                    current = None
+                elif low.startswith('out_time_us=') and duration > 0:
+                    try:
+                        us = float(low.split('=', 1)[1].strip())
+                        _pct(min(100.0, (us / 1000000.0) / duration * 100.0), 0.0, 45.0)
+                    except Exception:
+                        pass
+            if current is not None:
+                found.append((current, min(duration or (current + min_still), current + min_still)))
+        finally:
+            if p is not None:
+                try:
+                    if p.poll() is None:
+                        p.kill()
+                    rc = p.wait(timeout=5)
+                except Exception:
+                    pass
+        return rc, found
+
+    rc1, freezes = _run_freeze_scan(True)
+    if rc1 != 0 and not freezes and not _cancelled():
+        _, freezes = _run_freeze_scan(False)
+
+    # --- pass 1b: game death screens (desaturation/grey-out, red flash, fade to black) ---
+    deaths = []
+    if include_deaths and not _cancelled():
+        try:
+            import numpy as np
+            dfps = 2.0 if not thorough else 4.0
+            dw, dh = 160, 90
+
+            def _run_death_pipe(use_cuda):
+                dcmd = ['ffmpeg', '-y', '-nostdin', '-v', 'error']
+                if use_cuda:
+                    dcmd += ['-hwaccel', 'cuda']
+                dcmd += ['-i', file_path, '-an', '-sn',
+                         '-vf', 'fps=%g,scale=%d:%d:flags=bilinear' % (dfps, dw, dh),
+                         '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']
+                dp = None
+                spans = []
+                try:
+                    dp = subprocess.Popen(
+                        dcmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+                    fbytes = dw * dh * 3
+                    sat_hist = []
+                    luma_hist = []
+                    active_s = None
+                    active_reason = ''
+                    idx = 0
+                    while not _cancelled():
+                        buf = dp.stdout.read(fbytes)
+                        if not buf or len(buf) < fbytes:
+                            break
+                        arr = np.frombuffer(buf, dtype=np.uint8).reshape((dh, dw, 3)).astype(np.float32)
+                        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+                        luma = float((0.299 * r + 0.587 * g + 0.114 * b).mean())
+                        cmax = np.maximum(np.maximum(r, g), b)
+                        cmin = np.minimum(np.minimum(r, g), b)
+                        sat = float((cmax - cmin).mean())
+                        red_bias = float((r - 0.5 * (g + b)).mean())
+                        t = idx / dfps
+                        sat_hist.append(sat)
+                        luma_hist.append(luma)
+                        if len(sat_hist) > int(dfps * 20):
+                            sat_hist.pop(0)
+                            luma_hist.pop(0)
+                        base_sat = float(np.median(sat_hist)) if len(sat_hist) >= 4 else sat
+                        base_luma = float(np.median(luma_hist)) if len(luma_hist) >= 4 else luma
+                        is_black = luma < 14.0
+                        is_desat = (base_sat > 16.0 and sat < base_sat * 0.48 and luma < base_luma * 0.85)
+                        is_red = (red_bias > 38.0 and luma < base_luma * 0.90)
+                        reason = ('fade to black' if is_black else
+                                  'death screen (desat)' if is_desat else
+                                  'death screen (red flash)' if is_red else '')
+                        if reason:
+                            if active_s is None:
+                                active_s = t
+                                active_reason = reason
+                        else:
+                            if active_s is not None:
+                                if t - active_s >= 1.2:
+                                    spans.append((active_s, t, active_reason))
+                                active_s = None
+                                active_reason = ''
+                        idx += 1
+                        if duration > 0 and idx % 20 == 0:
+                            _pct(min(100.0, t / duration * 100.0), 45.0, 75.0)
+                    if active_s is not None:
+                        end_t = idx / dfps
+                        if end_t - active_s >= 1.2:
+                            spans.append((active_s, end_t, active_reason))
+                    return idx > 0, spans
+                finally:
+                    if dp is not None:
+                        try:
+                            if dp.stdout:
+                                dp.stdout.close()
+                        except Exception:
+                            pass
+                        try:
+                            dp.terminate()
+                            dp.wait(timeout=5)
+                        except Exception:
+                            try:
+                                dp.kill()
+                            except Exception:
+                                pass
+
+            ok_d, deaths = _run_death_pipe(True)
+            if not ok_d and not _cancelled():
+                _, deaths = _run_death_pipe(False)
+        except Exception:
+            deaths = []
+
+    # --- pass 2: quiet stretches (optional) ---------------------------------
+    if include_silence and not _cancelled():
+        sil_start = None
+        cmd2 = ['ffmpeg', '-y', '-nostdin', '-hide_banner', '-nostats', '-loglevel', 'info',
+                '-progress', 'pipe:2', '-i', file_path, '-vn', '-ac', '1', '-ar', '16000',
+                '-af', 'silencedetect=noise=-38dB:d=2', '-f', 'null', '-']
+        proc2 = None
+        try:
+            proc2 = subprocess.Popen(cmd2, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                     text=True, encoding='utf-8', errors='replace', bufsize=1,
+                                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            for line in iter(proc2.stderr.readline, ''):
+                if _cancelled():
+                    try:
+                        proc2.kill()
+                    except Exception:
+                        pass
+                    break
+                low = (line or '').strip().lower()
+                if 'silence_start:' in low:
+                    try:
+                        sil_start = float(low.split('silence_start:')[1].strip())
+                    except Exception:
+                        sil_start = None
+                elif 'silence_end:' in low:
+                    try:
+                        sil_end = float(low.split('silence_end:')[1].strip().split('|')[0])
+                        if sil_start is not None and sil_end > sil_start:
+                            silences.append((sil_start, sil_end))
+                    except Exception:
+                        pass
+                    sil_start = None
+                elif low.startswith('out_time_us=') and duration > 0:
+                    try:
+                        us = float(low.split('=', 1)[1].strip())
+                        _pct(min(100.0, (us / 1000000.0) / duration * 100.0), 70.0, 100.0)
+                    except Exception:
+                        pass
+        finally:
+            if proc2 is not None:
+                try:
+                    if proc2.poll() is None:
+                        proc2.kill()
+                    proc2.wait(timeout=5)
+                except Exception:
+                    pass
+
+    if _cancelled():
+        return []
+
+    # --- merge ---------------------------------------------------------------
+    raw = []
+    pad = 0.8
+    for s, e in freezes:
+        s2 = max(0.0, s - pad)
+        e2 = min(duration or (e + pad), e + pad)
+        if e2 - s2 >= 1.0:
+            raw.append({'start': s2, 'end': e2, 'kind': 'still', 'reasons': ['still screen']})
+    for s, e, why in deaths:
+        s2 = max(0.0, s - 1.0)
+        e2 = min(duration or (e + 1.0), e + 1.0)
+        if e2 - s2 >= 1.0:
+            raw.append({'start': s2, 'end': e2, 'kind': 'death', 'reasons': [why]})
+    for s, e in silences:
+        if e - s < 2.0:
+            continue
+        raw.append({'start': max(0.0, s - 0.3), 'end': min(duration or e, e + 0.3),
+                    'kind': 'silence', 'reasons': ['quiet audio']})
+    raw.sort(key=lambda c: c['start'])
+    merged = []
+    for c in raw:
+        if merged and c['start'] <= merged[-1]['end'] + 1.0:
+            merged[-1]['end'] = max(merged[-1]['end'], c['end'])
+            for r in c['reasons']:
+                if r not in merged[-1]['reasons']:
+                    merged[-1]['reasons'].append(r)
+            if c['kind'] == 'still':
+                merged[-1]['kind'] = 'still'
+        else:
+            merged.append({'start': c['start'], 'end': c['end'], 'kind': c['kind'],
+                           'reasons': list(c['reasons'])})
+    out = []
+    for c in merged:
+        length = c['end'] - c['start']
+        if length < 1.2:
+            continue
+        score = length
+        if 'still screen' in c['reasons']:
+            score += 2.0
+        if 'quiet audio' in c['reasons']:
+            score += 0.5
+        out.append({'start': round(c['start'], 2), 'end': round(c['end'], 2),
+                    'duration': round(length, 2), 'kind': c['kind'],
+                    'reason': ' + '.join(c['reasons']), 'score': round(score, 2)})
+    out.sort(key=lambda c: c['start'])
+    if len(out) > 2000:
+        out = sorted(out, key=lambda c: c['score'], reverse=True)[:2000]
+        out.sort(key=lambda c: c['start'])
+    if progress is not None:
+        try:
+            progress(100)
+        except Exception:
+            pass
+    if log:
+        try:
+            log('Retry scan: %d candidate span(s) in %.1f min of footage.' %
+                (len(out), duration / 60.0))
+        except Exception:
+            pass
+    return out
+
+
 class TimelineRenderingEngine:
     """
     MASTER CANVAS COMPOSITOR ENGINE (v0.9.4e)
@@ -5118,6 +11918,13 @@ class TimelineRenderingEngine:
         return max(clip.get_end_time() for clip in self.timeline.clips)
 
     def get_video_metadata(self, file_path):
+        # Phone clips are coded landscape with a rotation matrix; ffmpeg
+        # autorotates them, so the canvas must use the upright size. Coded
+        # width/height here made Source Match a landscape canvas with a
+        # giant portrait clip and black side bars.
+        display = probe_display_size(file_path)
+        if display:
+            return display
         try:
             cmd = ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
                    '-show_entries', 'stream=width,height,codec_name', '-of', 'json', file_path]
@@ -5155,22 +11962,39 @@ class TimelineRenderingEngine:
                 self.log("AUDIO-ONLY EXPORT: rendering the audio master only (no video stream).")
 
             timeline_duration = self.get_timeline_duration()
-            timeline_fps = self.settings.get('timeline_fps', 60.0)
-            sorted_clips = sorted(self.timeline.clips, key=lambda c: c.start_time)
-            # FEATS1: per-clip crop/rotate are CPU filters - any geometry on the
+            raw_timeline_fps = self.settings.get('timeline_fps', 60.0)
+            timeline_fps = float(raw_timeline_fps or 60.0)
+            timeline_fps_str = str(timeline_fps)
+            sorted_clips = sorted(self.timeline.clips, key=lambda c: (int(getattr(c, 'track', 0) or 0), c.start_time))
+            # FEATS1: per-clip crop/rotate/layout are CPU filters - any geometry on the
             # timeline forces the whole export onto the CPU compositing path
             # (keeps the canvas format consistent; avoids CUDA/CPU mixing).
             any_clip_geometry = any(
                 build_geometry_filters(getattr(c, 'crop', None), getattr(c, 'rotation', 0))
+                or getattr(c, 'layout_rect', None)
                 for c in sorted_clips)
+            # R81: layered FX are filter-graph work on the finished canvas, so
+            # they force the safe CPU-compositing path (no CUDA/CPU mixing).
+            fx_layers = list(self.settings.get('video_fx_layers') or [])
+            has_video_fx = bool(fx_layers)
+            force_cpu_composite = bool(any_clip_geometry)
             if any_clip_geometry:
                 self.log("Crop/rotate on timeline: using CPU compositing for this export.")
+            if has_video_fx:
+                self.log("Video FX: %d layer(s) - GPU decode & scaling active (Hybrid mode)." % len(fx_layers))
 
-            source_width, source_height = self.get_video_metadata(sorted_clips[0].file_path)
+            # Source Match follows the real footage, not a generated intro
+            # card or a short cut in the opposite orientation.
+            _primary_clip = primary_source_clip(sorted_clips) or sorted_clips[0]
+            source_width, source_height = (
+                frame_size_after_geometry(_primary_clip.file_path,
+                                          getattr(_primary_clip, 'crop', None),
+                                          getattr(_primary_clip, 'rotation', 0))
+                or self.get_video_metadata(_primary_clip.file_path))
             # Auto-detect source bit depth and set pixel_format / resolution for project
             try:
                 probe_cmd = ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
-                             '-show_entries', 'stream=pix_fmt,width,height,codec_name', '-of', 'json', sorted_clips[0].file_path]
+                             '-show_entries', 'stream=pix_fmt,width,height,codec_name,avg_frame_rate,r_frame_rate', '-of', 'json', _primary_clip.file_path]
                 probe_res = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
                 probe_data = json.loads(probe_res.stdout or '{}')
                 stream = probe_data.get('streams',[{}])[0]
@@ -5180,10 +12004,41 @@ class TimelineRenderingEngine:
                     self.settings['pixel_format'] = 1
                 else:
                     self.settings['pixel_format'] = 0
-                # Auto-lock resolution to source if export_res_index is 0
+                # Auto-lock resolution to the upright decoded frame if
+                # Source Match is selected (never the coded phone size).
                 if self.settings.get('export_res_index', 0) == 0:
-                    source_width = int(stream.get('width', source_width))
-                    source_height = int(stream.get('height', source_height))
+                    _display = frame_size_after_geometry(
+                        _primary_clip.file_path,
+                        getattr(_primary_clip, 'crop', None),
+                        getattr(_primary_clip, 'rotation', 0))
+                    if _display:
+                        source_width, source_height = _display
+                    else:
+                        source_width = int(stream.get('width', source_width))
+                        source_height = int(stream.get('height', source_height))
+                if raw_timeline_fps in (0, 0.0, None, 'source'):
+                    _matched_fps = None
+                    _matched_str = None
+                    for _fr_key in ('avg_frame_rate', 'r_frame_rate'):
+                        _fr_val = str(stream.get(_fr_key) or '').strip()
+                        if '/' in _fr_val:
+                            _n_s, _d_s = _fr_val.split('/', 1)
+                            _n, _d = float(_n_s), float(_d_s)
+                            if _d > 0 and _n > 0 and 1.0 <= (_n / _d) <= 240.0:
+                                _matched_fps = _n / _d
+                                _matched_str = _fr_val
+                                break
+                        elif _fr_val:
+                            _fv = float(_fr_val)
+                            if 1.0 <= _fv <= 240.0:
+                                _matched_fps = _fv
+                                _matched_str = f"{_fv:.6f}"
+                                break
+                    if _matched_fps and _matched_str:
+                        timeline_fps = _matched_fps
+                        timeline_fps_str = _matched_str
+                        self.settings['timeline_fps'] = timeline_fps
+                        self.log(f"FPS Source Match: using {timeline_fps_str} ({timeline_fps:.4f} fps) from {os.path.basename(_primary_clip.file_path)}")
             except Exception:
                 pass
 
@@ -5256,7 +12111,7 @@ class TimelineRenderingEngine:
             self.settings['export_height'] = export_height
             pipeline_buf = get_pipeline_buffer_sizes(self.settings)
 
-            if use_gpu_composite and use_gpu_decode and is_nvenc and not any_clip_geometry:
+            if use_gpu_composite and use_gpu_decode and is_nvenc and not force_cpu_composite:
                 self.log(f"🚀 5070 TURBO MODE ACTIVE - Full GPU Canvas (VRAM only) [V7 FIXED]")
                 self.log(f"   Target: {pipeline_buf.get('frames_needed', 128)} frames * {pipeline_buf.get('frame_mb', 12):.1f}MB = {pipeline_buf.get('frames_needed', 128)*pipeline_buf.get('frame_mb', 12)/1024:.1f}GB VRAM")
             else:
@@ -5274,6 +12129,7 @@ class TimelineRenderingEngine:
             cmd_inputs_v = []
             cmd_inputs_a = []
 
+            clip_stream_rotations = []
             for clip in sorted_clips:
                 cmd_inputs_a.extend(['-ss', str(clip.in_point)])
                 cmd_inputs_a.extend(['-t', str(clip.get_trimmed_duration())])
@@ -5281,10 +12137,16 @@ class TimelineRenderingEngine:
 
                 cmd_inputs_v.extend(['-ss', str(clip.in_point)])
                 cmd_inputs_v.extend(['-t', str(clip.get_trimmed_duration())])
-                
-                if use_gpu_composite and use_gpu_decode and is_nvenc and not any_clip_geometry:
+
+                s_rot = probe_stream_rotation(clip.file_path)
+                has_rot = abs(s_rot) % 360.0 >= 1.0
+                clip_stream_rotations.append(has_rot)
+                if use_gpu_composite and use_gpu_decode and is_nvenc and not force_cpu_composite and not has_rot:
                     cmd_inputs_v.extend(['-thread_queue_size', str(pipeline_buf['thread_queue_size']), '-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda', '-extra_hw_frames', str(pipeline_buf['extra_hw_frames']), '-i', clip.file_path])
                 else:
+                    # Rotated clips (e.g. portrait phone video) must NOT use
+                    # -hwaccel_output_format cuda, because FFmpeg's autorotate
+                    # only runs on CPU frames and otherwise flips the video 90 deg.
                     codec = self._get_video_codec(clip.file_path)
                     cmd_inputs_v.extend(build_hw_decode_input_args(clip.file_path, codec, use_gpu_decode, None, pipeline_buf['thread_queue_size'], pipeline_buf['extra_hw_frames']))
 
@@ -5303,7 +12165,7 @@ class TimelineRenderingEngine:
                 
             early_filters_check = self._build_video_filters()
             early_text_check = getattr(self.timeline, 'text_clips', [])
-            early_is_turbo_check = self.settings.get('use_gpu_composite', False) and self.settings.get('use_gpu_decode', False) and 'nvenc' in self.settings.get('video_codec','') and not any_clip_geometry
+            early_is_turbo_check = self.settings.get('use_gpu_composite', False) and self.settings.get('use_gpu_decode', False) and 'nvenc' in self.settings.get('video_codec','') and not force_cpu_composite
             has_real_filters = has_optional_video_filters(self.settings)
             early_hybrid = early_is_turbo_check and bool(has_real_filters or early_text_check)
             force_cpu_overlay_for_10bit = False
@@ -5313,17 +12175,17 @@ class TimelineRenderingEngine:
                 self.log(f"TURBO 10-bit FULL VRAM: No filters, staying in VRAM with p010 overlay_cuda - {pipeline_buf.get('frames_needed', 128)} frames target")
                 
             canvas_is_cuda = False
-            if use_gpu_composite and use_gpu_decode and is_nvenc:
+            if use_gpu_composite and use_gpu_decode and is_nvenc and not force_cpu_composite:
                 if early_hybrid:
-                    video_filter_complex.append(f"color=c=black:s={export_width}x{export_height}:r={timeline_fps}:d={timeline_duration},format={canvas_format}[bg0]")
+                    video_filter_complex.append(f"color=c=black:s={export_width}x{export_height}:r={timeline_fps_str}:d={timeline_duration},format={canvas_format}[bg0]")
                 elif is_10bit:
-                    video_filter_complex.append(f"color=c=black:s={export_width}x{export_height}:r={timeline_fps}:d={timeline_duration},format={canvas_format}[bg0]")
+                    video_filter_complex.append(f"color=c=black:s={export_width}x{export_height}:r={timeline_fps_str}:d={timeline_duration},format={canvas_format}[bg0]")
                     self.log(f"10-bit no-filter: Using CPU canvas to avoid overlay_cuda p010 crash (FFmpeg 9.01 bug) - 8-bit would be full VRAM")
                 else:
-                    video_filter_complex.append(f"color=c=black:s={export_width}x{export_height}:r={timeline_fps}:d={timeline_duration},format={canvas_format},hwupload_cuda,scale_cuda=format={canvas_format_cuda}[bg0]")
+                    video_filter_complex.append(f"color=c=black:s={export_width}x{export_height}:r={timeline_fps_str}:d={timeline_duration},format={canvas_format},hwupload_cuda,scale_cuda=format={canvas_format_cuda}[bg0]")
                     canvas_is_cuda = True
             else:
-                video_filter_complex.append(f"color=c=black:s={export_width}x{export_height}:r={timeline_fps}:d={timeline_duration},format={canvas_format}[bg0]")
+                video_filter_complex.append(f"color=c=black:s={export_width}x{export_height}:r={timeline_fps_str}:d={timeline_duration},format={canvas_format}[bg0]")
 
             audio_inputs = []
 
@@ -5343,33 +12205,54 @@ class TimelineRenderingEngine:
 
                 # --- NATIVE RES SKIP + GPU TURBO LOGIC ---
                 try:
-                    clip_w, clip_h = self.get_video_metadata(clip.file_path)
-                except:
+                    _g = frame_size_after_geometry(
+                        clip.file_path, getattr(clip, 'crop', None),
+                        getattr(clip, 'rotation', 0))
+                    clip_w, clip_h = (_g if _g else
+                                      (export_width, export_height))
+                except Exception:
                     clip_w, clip_h = export_width, export_height
 
-                is_turbo = use_gpu_composite and use_gpu_decode and is_nvenc and not any_clip_geometry
+                is_turbo = use_gpu_composite and use_gpu_decode and is_nvenc and not force_cpu_composite
+                clip_has_rot = clip_stream_rotations[i] if i < len(clip_stream_rotations) else False
                 use_cpu_overlay = early_hybrid or (is_10bit and is_turbo)
+                clip_is_cuda = is_turbo and not clip_has_rot
+                up_prefix = f"format={canvas_format},hwupload_cuda," if (is_turbo and not use_cpu_overlay and clip_has_rot) else ""
                 
-                if clip_w == export_width and clip_h == export_height:
-                    if is_turbo and not use_cpu_overlay:
-                        scale_str = f"scale_cuda=format={canvas_format_cuda},setsar=1"
-                        self.log(f"Clip {i}: Native {clip_w}x{clip_h} == export -> TURBO SKIPPING scale (VRAM) 8-bit")
-                    elif is_turbo and use_cpu_overlay:
-                        scale_str = f"scale_cuda=format={canvas_format_cuda},hwdownload,format={canvas_format},setsar=1"
-                        self.log(f"Clip {i}: Native {clip_w}x{clip_h} == export -> {'HYBRID' if early_hybrid else '10-bit TURBO'} GPU->CPU via scale_cuda+hwdownload - {export_width}x{export_height}")
-                    else:
-                        scale_str = f"format={canvas_format},setsar=1"
-                        self.log(f"Clip {i}: Native {clip_w}x{clip_h} == export {export_width}x{export_height} -> SKIPPING scale/pad")
+                _lr = getattr(clip, 'layout_rect', None)
+                if _lr and len(_lr) >= 4:
+                    _nx, _ny, _nw, _nh = [float(v) for v in _lr[:4]]
+                    _box_x = max(0, (int(round(_nx * export_width)) // 2) * 2)
+                    _box_y = max(0, (int(round(_ny * export_height)) // 2) * 2)
+                    _box_w = max(16, (int(round(_nw * export_width)) // 2) * 2)
+                    _box_h = max(16, (int(round(_nh * export_height)) // 2) * 2)
+                    scale_str = (
+                        f"scale={_box_w}:{_box_h}:force_original_aspect_ratio=decrease,"
+                        f"format={canvas_format},pad={_box_w}:{_box_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
+                    )
+                    self.log(f"Clip {i}: Side-by-Side box {_box_w}x{_box_h} at ({_box_x},{_box_y})")
                 else:
-                    if is_turbo and not use_cpu_overlay:
-                        scale_str = f"scale_cuda={export_width}:{export_height}:force_original_aspect_ratio=decrease:format={canvas_format_cuda}"
-                        self.log(f"Clip {i}: {clip_w}x{clip_h} -> {export_width}x{export_height} TURBO GPU scaling 8-bit")
-                    elif is_turbo and use_cpu_overlay:
-                        scale_str = f"scale_cuda={export_width}:{export_height}:force_original_aspect_ratio=decrease:format={canvas_format_cuda},hwdownload,format={canvas_format},pad={export_width}:{export_height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
-                        self.log(f"Clip {i}: {clip_w}x{clip_h} -> {export_width}x{export_height} {'HYBRID' if early_hybrid else '10-bit TURBO'} GPU->CPU scaling via scale_cuda+hwdownload")
+                    _box_x = _box_y = 0
+                    if clip_w == export_width and clip_h == export_height:
+                        if is_turbo and not use_cpu_overlay:
+                            scale_str = f"{up_prefix}scale_cuda=format={canvas_format_cuda},setsar=1"
+                            self.log(f"Clip {i}: Native {clip_w}x{clip_h} == export -> TURBO SKIPPING scale (VRAM) 8-bit")
+                        elif clip_is_cuda and use_cpu_overlay:
+                            scale_str = f"scale_cuda=format={canvas_format_cuda},hwdownload,format={canvas_format},setsar=1"
+                            self.log(f"Clip {i}: Native {clip_w}x{clip_h} == export -> {'HYBRID' if early_hybrid else '10-bit TURBO'} GPU->CPU via scale_cuda+hwdownload - {export_width}x{export_height}")
+                        else:
+                            scale_str = f"format={canvas_format},setsar=1"
+                            self.log(f"Clip {i}: Native {clip_w}x{clip_h} == export {export_width}x{export_height} -> SKIPPING scale/pad")
                     else:
-                        scale_str = f"scale={export_width}:{export_height}:force_original_aspect_ratio=decrease,format={canvas_format},pad={export_width}:{export_height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
-                        self.log(f"Clip {i}: {clip_w}x{clip_h} -> {export_width}x{export_height} CPU scaling")
+                        if is_turbo and not use_cpu_overlay:
+                            scale_str = f"{up_prefix}scale_cuda={export_width}:{export_height}:force_original_aspect_ratio=decrease:format={canvas_format_cuda}"
+                            self.log(f"Clip {i}: {clip_w}x{clip_h} -> {export_width}x{export_height} TURBO GPU scaling 8-bit")
+                        elif clip_is_cuda and use_cpu_overlay:
+                            scale_str = f"scale_cuda={export_width}:{export_height}:force_original_aspect_ratio=decrease:format={canvas_format_cuda},hwdownload,format={canvas_format},pad={export_width}:{export_height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
+                            self.log(f"Clip {i}: {clip_w}x{clip_h} -> {export_width}x{export_height} {'HYBRID' if early_hybrid else '10-bit TURBO'} GPU->CPU scaling via scale_cuda+hwdownload")
+                        else:
+                            scale_str = f"scale={export_width}:{export_height}:force_original_aspect_ratio=decrease,format={canvas_format},pad={export_width}:{export_height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
+                            self.log(f"Clip {i}: {clip_w}x{clip_h} -> {export_width}x{export_height} CPU scaling")
                 
                 v_trans = f"[v{i}_trans]"
                 trans_type = getattr(clip, 'transition_type', None)
@@ -5403,9 +12286,9 @@ class TimelineRenderingEngine:
                     v_overlay_src = v_scaled
                     
                 if is_turbo and not use_cpu_overlay:
-                    video_filter_complex.append(f"{bg_in}{v_overlay_src}overlay_cuda=enable='between(t,{clip.start_time},{end_time})':eof_action=pass{bg_out}")
+                    video_filter_complex.append(f"{bg_in}{v_overlay_src}overlay_cuda=x={_box_x}:y={_box_y}:enable='between(t,{clip.start_time},{end_time})':eof_action=pass{bg_out}")
                 else:
-                    video_filter_complex.append(f"{bg_in}{v_overlay_src}overlay=enable='between(t,{clip.start_time},{end_time})':eof_action=pass{bg_out}")
+                    video_filter_complex.append(f"{bg_in}{v_overlay_src}overlay=x={_box_x}:y={_box_y}:enable='between(t,{clip.start_time},{end_time})':eof_action=pass{bg_out}")
 
                 # --- AUDIO GRAPH ---
                 is_turbo_audio = use_gpu_composite and use_gpu_decode and is_nvenc
@@ -5463,8 +12346,11 @@ class TimelineRenderingEngine:
 
             user_filters = self._build_video_filters()
             text_clips = getattr(self.timeline, 'text_clips', [])
-            is_turbo_final = self.settings.get('use_gpu_composite', False) and self.settings.get('use_gpu_decode', False) and 'nvenc' in self.settings.get('video_codec','')
-            cpu_bottleneck_active = bool(user_filters or text_clips)
+            is_turbo_final = (self.settings.get('use_gpu_composite', False)
+                              and self.settings.get('use_gpu_decode', False)
+                              and 'nvenc' in self.settings.get('video_codec', '')
+                              and not force_cpu_composite)
+            cpu_bottleneck_active = bool(user_filters or text_clips or has_video_fx)
                 
             if cpu_bottleneck_active:
                 if is_turbo_final:
@@ -5493,6 +12379,125 @@ class TimelineRenderingEngine:
                     pre_fps_v = "[v_filtered]"
             else:
                 pre_fps_v = last_v
+
+            # --- R81 VIDEO FX LAYERS (ranged / animated filters) ---
+            if has_video_fx and pre_fps_v:
+                try:
+                    _fx_faces = {}
+                    try:
+                        if fx_face_layers(fx_layers):
+                            self.status("Scanning clips for face protection...")
+                        _fx_faces = fx_face_tracks_for_export(
+                            fx_layers, sorted_clips, self.log,
+                            export_width, export_height)
+                    except Exception as _face_err:
+                        self.log("Face protection unavailable: %s" % _face_err)
+                    _gpu_fx_inputs = {}
+                    _prerendered = self.settings.get('_gpu_fx_prerendered') or {}
+                    _next_inp = len(sorted_clips)
+                    for _li, _layer in enumerate(fx_layers):
+                        if isinstance(_layer, dict) and _layer.get('preset') in ('sparkle', 'shooting'):
+                            _lid = str(_layer.get('id'))
+                            _fx_mov = _prerendered.get(_lid)
+                            if _fx_mov and os.path.exists(_fx_mov):
+                                _gpu_fx_inputs[_lid] = _next_inp
+                                _next_inp += 1
+                                _s_t = _layer.get('start')
+                                if _s_t is not None and float(_s_t) > 0:
+                                    cmd_inputs_v.extend(['-itsoffset', f'{float(_s_t):.3f}', '-i', _fx_mov])
+                                else:
+                                    cmd_inputs_v.extend(['-i', _fx_mov])
+                                self.log(f"GPU FX: using pre-rendered {_layer.get('name')} 1:1 shader overlay.")
+                    def _clip_fitted_rect(_c):
+                        try:
+                            _g = frame_size_after_geometry(
+                                _c.file_path, getattr(_c, 'crop', None),
+                                getattr(_c, 'rotation', 0))
+                            _cw, _ch = _g if _g else (export_width, export_height)
+                        except Exception:
+                            _cw, _ch = export_width, export_height
+                        _lr = getattr(_c, 'layout_rect', None)
+                        if _lr and len(_lr) >= 4:
+                            _nx, _ny, _nw, _nh = [float(v) for v in _lr[:4]]
+                            _bw = max(16.0, _nw * export_width)
+                            _bh = max(16.0, _nh * export_height)
+                            _sc = min(_bw / max(1.0, _cw), _bh / max(1.0, _ch))
+                            _fw, _fh = _cw * _sc, _ch * _sc
+                            return (
+                                _nx + (_bw - _fw) * 0.5 / export_width,
+                                _ny + (_bh - _fh) * 0.5 / export_height,
+                                _fw / export_width,
+                                _fh / export_height,
+                            )
+                        _sc = min(export_width / max(1.0, _cw), export_height / max(1.0, _ch))
+                        _fw, _fh = _cw * _sc, _ch * _sc
+                        return (
+                            (export_width - _fw) * 0.5 / export_width,
+                            (export_height - _fh) * 0.5 / export_height,
+                            _fw / export_width,
+                            _fh / export_height,
+                        )
+
+                    _export_fx_layers = []
+                    for _layer in fx_layers:
+                        if not isinstance(_layer, dict):
+                            continue
+                        _lcopy = dict(_layer)
+                        _ls = float(_lcopy.get('start') or 0.0)
+                        _le = float(_lcopy.get('end')) if _lcopy.get('end') is not None else float(timeline_duration)
+                        _best_rect = None
+                        _best_ov = -1.0
+                        for _c in sorted_clips:
+                            _cs = float(getattr(_c, 'start_time', 0.0) or 0.0)
+                            _ce = float(_c.get_end_time())
+                            _ov = min(_le, _ce) - max(_ls, _cs)
+                            if _ov > _best_ov:
+                                _best_ov = _ov
+                                _best_rect = _clip_fitted_rect(_c)
+                        if _best_rect is not None:
+                            _vx, _vy, _vw, _vh = _best_rect
+                            _is_padded = (_vx > 0.004 or _vy > 0.004 or _vw < 0.992 or _vh < 0.992)
+                            _raw_area = fx_area_value(_lcopy)
+                            if _raw_area is not None:
+                                _ax, _ay, _aw, _ah = _raw_area
+                                _lcopy['area'] = [
+                                    max(0.0, min(1.0, _vx + _ax * _vw)),
+                                    max(0.0, min(1.0, _vy + _ay * _vh)),
+                                    max(0.001, min(1.0, _aw * _vw)),
+                                    max(0.001, min(1.0, _ah * _vh)),
+                                ]
+                            elif _is_padded:
+                                # Clip full-video FX to the actual video rect so it
+                                # never covers pillarbox / letterbox black bars.
+                                _lcopy['area'] = [
+                                    max(0.0, min(1.0, _vx)),
+                                    max(0.0, min(1.0, _vy)),
+                                    max(0.001, min(1.0, _vw)),
+                                    max(0.001, min(1.0, _vh)),
+                                ]
+                            _raw_holes = fx_holes_value(_lcopy)
+                            if _raw_holes:
+                                _lcopy['holes'] = [
+                                    [
+                                        max(0.0, min(1.0, _vx + _hx * _vw)),
+                                        max(0.0, min(1.0, _vy + _hy * _vh)),
+                                        max(0.001, min(1.0, _hw * _vw)),
+                                        max(0.001, min(1.0, _hh * _vh)),
+                                    ]
+                                    for (_hx, _hy, _hw, _hh) in _raw_holes
+                                ]
+                        _export_fx_layers.append(_lcopy)
+
+                    _fx_parts, _fx_out, _fx_count = build_video_fx_graph(
+                        pre_fps_v, _export_fx_layers, export_width, export_height,
+                        timeline_fps, timeline_duration, pix_fmt=canvas_format,
+                        log=self.log, face_tracks=_fx_faces, gpu_fx_inputs=_gpu_fx_inputs)
+                    if _fx_parts:
+                        video_filter_complex.extend(_fx_parts)
+                        pre_fps_v = _fx_out
+                        self.log("Video FX: %d layer(s) applied to the finished canvas." % _fx_count)
+                except Exception as _fx_err:
+                    self.log("Video FX failed to compile - export continues without FX: %s" % _fx_err)
 
             # --- TEXT OVERLAYS (drawtext) ---
             text_clips = getattr(self.timeline, 'text_clips', [])
@@ -5545,7 +12550,9 @@ class TimelineRenderingEngine:
 
             # --- VOICEOVER AUDIO CLIPS ---
             vo_clips = getattr(self.timeline, 'audio_clips', [])
-            vo_input_offset = len(sorted_clips)
+            _is_single_pass_av = bool(self.settings.get('single_pass_render', True)) and not bool(self.settings.get('audio_only_render', False))
+            _gpu_fx_in_a = len(locals().get('_gpu_fx_inputs') or {}) if _is_single_pass_av else 0
+            vo_input_offset = len(sorted_clips) + _gpu_fx_in_a
             for vi, vo in enumerate(vo_clips):
                 vo_idx = vo_input_offset + vi
                 vo_in = f"[{vo_idx}:a]"
@@ -5554,7 +12561,10 @@ class TimelineRenderingEngine:
                 chain = ""
                 if delay_ms > 0:
                     chain = f"adelay={delay_ms}|{delay_ms},"
-                chain += "volume=0dB"
+                vo_vol = -90.0 if getattr(vo, 'muted', False) else float(getattr(vo, 'volume', 0.0) or 0.0)
+                chain += f"volume={vo_vol}dB"
+                if getattr(vo, 'normalization', False) and not getattr(vo, 'muted', False):
+                    chain += ",loudnorm"
                 audio_filter_complex.append(f"{vo_in}{chain}{vo_ready}")
                 audio_inputs.append(vo_ready)
 
@@ -5564,7 +12574,7 @@ class TimelineRenderingEngine:
                     map_a = audio_inputs[0]
                 else:
                     inputs_str = "".join(audio_inputs)
-                    audio_filter_complex.append(f"{inputs_str}amix=inputs={len(audio_inputs)}:duration=longest:dropout_transition=0[out_a]")
+                    audio_filter_complex.append(f"{inputs_str}amix=inputs={len(audio_inputs)}:duration=longest:dropout_transition=0:normalize=0[out_a]")
                     map_a = "[out_a]"
             else:
                 audio_filter_complex.append(f"anullsrc=r=48000:cl=stereo[out_a]")
@@ -5599,7 +12609,8 @@ class TimelineRenderingEngine:
                 base_name, ext = os.path.splitext(os.path.basename(self.output_path))
                 if not ext:
                     ext = '.mp4'
-                temp_v_path = os.path.join(temp_dir, f"{base_name}_video_part{ext}")
+                _safe_ext = ext if (ext and ext.lower() in {'.mp4', '.mkv', '.mov', '.webm', '.avi', '.flv', '.ts', '.m4v'}) else get_export_extension_for_settings(self.settings)
+                temp_v_path = os.path.join(temp_dir, f"{base_name}_video_part{_safe_ext}")
                 temp_a_path = os.path.join(temp_dir, f"{base_name}_audio_part.wav")
             
             # Synchronous I/O optimization: Ensure proper buffer allocation for HDD
@@ -5607,7 +12618,7 @@ class TimelineRenderingEngine:
             self.log("Setting up synchronous I/O and frame buffer optimizations...")
 
             # --- 1. Video Command ---
-            video_cmd = ['ffmpeg', '-y', '-v', 'warning', '-stats', '-stats_period', '0.5', '-fflags', '+genpts']
+            video_cmd = ['ffmpeg', '-y', '-v', 'warning', '-stats', '-stats_period', '0.5']
             video_cmd.extend(['-init_hw_device', 'cuda=0'])
             video_cmd.extend(['-filter_threads', str(min(cpu_cores, 8)), '-filter_complex_threads', str(min(cpu_cores, 8))])
             video_cmd.extend(['-extra_hw_frames', str(pipeline_buf['extra_hw_frames'])])
@@ -5622,7 +12633,7 @@ class TimelineRenderingEngine:
             video_cmd.extend(['-map', map_v])
             
             codec = self.settings.get('video_codec', 'hevc_nvenc')
-            video_cmd.extend(['-r', str(timeline_fps)])
+            video_cmd.extend(['-r', timeline_fps_str])
             video_cmd.extend(['-c:v', codec])
             if 'nvenc' in codec:
                 video_cmd.extend(build_nvenc_cbr_args(self.settings, timeline_fps, is_zero_copy=zero_copy_video))
@@ -5678,6 +12689,7 @@ class TimelineRenderingEngine:
             append_output_file_args(mux_cmd, self.output_path, self.settings, self.log)
 
             def execute_pass(cmd_run, pass_start, pass_end, pass_name, throughput_path=None):
+                self.status(f"Starting {pass_name} Pass...")
                 self.log(f"Starting {pass_name} Pass...")
                 
                 start_t = time.time()
@@ -5757,7 +12769,9 @@ class TimelineRenderingEngine:
                             f.writelines(error_log)
                     except Exception:
                         pass
-                    return False, f"{pass_name} pass failed with code {self.encoder_process.returncode}"
+                    _crash_hint = f" (details: {crash_log_path})"
+                    return False, "{0} pass failed with code {1}{2}".format(
+                        pass_name, self.encoder_process.returncode, _crash_hint)
                 return True, f"{pass_name} pass complete."
 
             start_time = time.time()
@@ -5809,7 +12823,7 @@ class TimelineRenderingEngine:
                 # file. cmd_inputs_v already opens every clip once with the
                 # video-grade options (a superset the audio chain ignores), so
                 # the existing [i:v] / [i:a] / [vo:a] labels stay valid as-is.
-                single_cmd = ['ffmpeg', '-y', '-v', 'warning', '-stats', '-stats_period', '0.5', '-fflags', '+genpts']
+                single_cmd = ['ffmpeg', '-y', '-v', 'warning', '-stats', '-stats_period', '0.5']
                 single_cmd.extend(['-init_hw_device', 'cuda=0'])
                 single_cmd.extend(['-filter_threads', str(min(cpu_cores, 8)), '-filter_complex_threads', str(min(cpu_cores, 8))])
                 single_cmd.extend(['-extra_hw_frames', str(pipeline_buf['extra_hw_frames'])])
@@ -5818,7 +12832,7 @@ class TimelineRenderingEngine:
                 single_cmd.extend(['-filter_complex', ';'.join(video_filter_complex + audio_filter_complex)])
                 single_cmd.extend(['-map', map_v])
                 single_cmd.extend(['-map', map_a])
-                single_cmd.extend(['-r', str(timeline_fps)])
+                single_cmd.extend(['-r', timeline_fps_str])
                 single_cmd.extend(['-c:v', codec])
                 if 'nvenc' in codec:
                     single_cmd.extend(build_nvenc_cbr_args(self.settings, timeline_fps, is_zero_copy=zero_copy_video))
@@ -5885,6 +12899,7 @@ class TimelineRenderingEngine:
             return False, str(e)
         finally:
             _remove_render_temp_dir(locals().get('temp_dir'))
+            _remove_render_temp_dir(self.settings.get('_fx_tmp_dir') or locals().get('_fx_tmp_dir'))
             self.stop()
 
 class TimelineExportThread(QThread):
@@ -5937,8 +12952,9 @@ class EncodingThread(QThread):
             # real line of work, which is why export failed instantly every time.
             temp_dir = tempfile.mkdtemp(prefix='fastencode_', dir=str(_temp_root_from_settings(self.settings)))
             out_base, out_ext = os.path.splitext(os.path.basename(self.output_file))
-            if not out_ext:
-                out_ext = '.mp4'
+            if not out_ext or out_ext.lower() not in {'.mp4', '.mkv', '.mov', '.webm', '.avi', '.flv', '.ts', '.m4v'}:
+                out_base = os.path.basename(self.output_file).rstrip('. ')
+                out_ext = get_export_extension_for_settings(self.settings) if hasattr(self, 'settings') else '.mp4'
             temp_v_path = os.path.join(temp_dir, f"{out_base}_video_part{out_ext}")
             temp_a_path = os.path.join(temp_dir, f"{out_base}_audio_part.wav")
 
@@ -6120,9 +13136,9 @@ class ExportDialog(QDialog):
         self.setWindowTitle("Export Timeline Settings - FastEncode Pro")
         self.setMinimumSize(1020, 780)
         self.setModal(True)
-        self.setWindowFlags(Qt.WindowType.Dialog)
-        # Keep dark theme but no translucency
-        self.setStyleSheet("QDialog { background: #0b0b0f; }")
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
+        # Solid in-app card matching master UI concept (no OS title/close/minimize chrome)
+        self.setStyleSheet("QDialog { background: #0b0c13; border: 1px solid rgba(34,211,238,0.35); border-radius: 16px; }")
         
         self.hw_caps = getattr(self.app, 'hw_caps', None) if self.app else detect_hardware_capabilities()
         self.codec_options = get_codec_display_list(self.hw_caps)
@@ -6373,11 +13389,12 @@ class ExportDialog(QDialog):
         fps_label.setStyleSheet("font-size: 10px; color: rgba(255,255,255,0.5);")
         self.fps_combo = QComboBox()
         self.fps_combo.addItems([
+            "Source Match (Original FPS)",
             "23.976 fps (Cinematic)", "24.0 fps (Film)", "25.0 fps (PAL)", 
             "29.97 fps (NTSC)", "30.0 fps (Standard)", "50.0 fps (High-Motion PAL)", 
             "59.94 fps", "60.0 fps (Smooth High-Motion)", "120.0 fps (HFR)"
         ])
-        self.fps_combo.setCurrentIndex(7) # Match 60.0 fps screenshot
+        self.fps_combo.setCurrentIndex(8) # Match 60.0 fps screenshot
         
         res_layout.addWidget(res_label, 0, 0)
         res_layout.addWidget(self.res_combo, 1, 0)
@@ -6716,11 +13733,7 @@ class ExportDialog(QDialog):
         self.gpu_check.setChecked(True)
         self.gpu_decode_check = QCheckBox("Enable Hardware Decoding (NVDEC/AMF/QSV)")
         self.gpu_decode_check.setChecked(True)
-        self.gpu_composite_check = QCheckBox("Enable Full GPU Compositing (TURBO - stays in VRAM)")
-        self.gpu_composite_check.setChecked(True)
-        self.gpu_composite_check.setStyleSheet("color: #00ff88; font-weight: bold;")
-        
-        for chk in [self.gpu_check, self.gpu_decode_check, self.gpu_composite_check]:
+        for chk in [self.gpu_check, self.gpu_decode_check]:
             gpu_layout.addWidget(chk)
             
         layout.addWidget(gpu_group)
@@ -6835,7 +13848,7 @@ class ExportDialog(QDialog):
     def get_settings(self):
         codec_map = {i: cid for i, (_, cid) in enumerate(self.codec_options)}
         audio_map = {0: "aac", 1: "pcm_s24le", 2: "flac", 3: "aac", 4: "copy"}
-        fps_map = {0: 23.976, 1: 24.0, 2: 25.0, 3: 29.97, 4: 30.0, 5: 50.0, 6: 59.94, 7: 60.0, 8: 120.0}
+        fps_map = {0: 0.0, 1: 23.976, 2: 24.0, 3: 25.0, 4: 29.97, 5: 30.0, 6: 50.0, 7: 59.94, 8: 60.0, 9: 120.0}
         rc = self._rate_control_value()
         
         # Parse resolution combo
@@ -6847,7 +13860,7 @@ class ExportDialog(QDialog):
             'audio_codec': audio_map.get(self.audio_combo.currentIndex(), "aac"),
             'use_gpu': self.gpu_check.isChecked() if hasattr(self, 'gpu_check') else True,
             'use_gpu_decode': self.gpu_decode_check.isChecked() if hasattr(self, 'gpu_decode_check') else True,
-            'use_gpu_composite': self.gpu_composite_check.isChecked() if hasattr(self, 'gpu_composite_check') else True,
+            'use_gpu_composite': False,
             'bitrate_mbps': self._last_bitrate_mbps,
             'cq_value': self._last_cq_value if rc == 'cqp' else 18,
             'prores_profile': self.prores_profile_combo.currentIndex() if hasattr(self, 'prores_profile_combo') else 0,
@@ -6872,39 +13885,293 @@ class ExportDialog(QDialog):
             pass
         return settings
 
+class _FepLogViewerDialog(QDialog):
+    """In-app viewer for FFmpeg crash logs, startup crash.log, and preview-debug.log."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("FFmpeg & Crash Logs - FastEncode Pro")
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
+        self.resize(820, 560)
+        self.setStyleSheet(
+            "QDialog { background-color: #0b0c13; border: 1px solid rgba(34,211,238,0.45);"
+            " border-radius: 16px; }"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        t = QLabel("FASTENCODE PRO  •  FFMPEG & CRASH LOGS")
+        t.setStyleSheet(
+            "color: #ffffff; font-size: 11px; font-weight: 700; letter-spacing: 1.5px;"
+            " font-family: 'Consolas', 'Courier New', monospace;"
+        )
+        hdr.addWidget(t)
+        hdr.addStretch()
+        xbtn = QPushButton("✕")
+        xbtn.setFixedSize(26, 26)
+        xbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+        xbtn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.08); color: #e2e8f0;"
+            " border: 1px solid rgba(255,255,255,0.14); border-radius: 13px; font-weight: bold; }"
+            "QPushButton:hover { background: #ef4444; color: white; }"
+        )
+        xbtn.clicked.connect(self.close)
+        hdr.addWidget(xbtn)
+        lay.addLayout(hdr)
+
+        pick_row = QHBoxLayout()
+        self.log_combo = QComboBox()
+        self.log_combo.setStyleSheet(
+            "background: #0e1019; color: #f1f5f9; border: 1px solid rgba(255,255,255,0.14);"
+            " border-radius: 8px; padding: 6px 10px; font-size: 10pt;"
+        )
+        self.log_combo.currentIndexChanged.connect(self._load_selected)
+        pick_row.addWidget(self.log_combo, stretch=1)
+        ref_btn = QPushButton("Refresh")
+        ref_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ref_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.08); color: #e2e8f0;"
+            " border: 1px solid rgba(255,255,255,0.16); border-radius: 8px; padding: 6px 14px; }"
+            "QPushButton:hover { border-color: #22d3ee; color: #22d3ee; }"
+        )
+        ref_btn.clicked.connect(self.refresh_logs)
+        pick_row.addWidget(ref_btn)
+        lay.addLayout(pick_row)
+
+        self.viewer = QTextEdit()
+        self.viewer.setReadOnly(True)
+        self.viewer.setStyleSheet(
+            "background: #06070c; color: #e2e8f0; border: 1px solid rgba(255,255,255,0.08);"
+            " border-radius: 10px; font-family: 'Consolas', 'Courier New', monospace;"
+            " font-size: 9.5pt; padding: 10px;"
+        )
+        lay.addWidget(self.viewer, stretch=1)
+
+        foot = QHBoxLayout()
+        copy_btn = QPushButton("Copy Log")
+        copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        copy_btn.setStyleSheet(
+            "QPushButton { background: rgba(34,211,238,0.16); color: #22d3ee;"
+            " border: 1px solid rgba(34,211,238,0.45); border-radius: 8px; padding: 7px 14px; font-weight: bold; }"
+            "QPushButton:hover { background: rgba(34,211,238,0.3); color: white; }"
+        )
+        copy_btn.clicked.connect(self._copy_log)
+        foot.addWidget(copy_btn)
+
+        open_btn = QPushButton("Open Folder")
+        open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.08); color: #e2e8f0;"
+            " border: 1px solid rgba(255,255,255,0.16); border-radius: 8px; padding: 7px 14px; }"
+            "QPushButton:hover { border-color: #22d3ee; color: #22d3ee; }"
+        )
+        open_btn.clicked.connect(self._open_folder)
+        foot.addWidget(open_btn)
+        foot.addStretch()
+        close_btn = QPushButton("Close")
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.10); color: white;"
+            " border: 1px solid rgba(255,255,255,0.2); border-radius: 8px; padding: 7px 18px; font-weight: bold; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.2); }"
+        )
+        close_btn.clicked.connect(self.close)
+        foot.addWidget(close_btn)
+        lay.addLayout(foot)
+
+        self.refresh_logs()
+
+    def _discover_logs(self):
+        found = []
+        tmp = tempfile.gettempdir()
+        try:
+            for name in os.listdir(tmp):
+                if name.lower().startswith("ffmpeg_crash_") and name.lower().endswith(".log"):
+                    p = os.path.join(tmp, name)
+                    if os.path.isfile(p):
+                        found.append((os.path.getmtime(p), f"FFmpeg: {name}", p))
+        except Exception:
+            pass
+        found.sort(key=lambda x: x[0], reverse=True)
+        for label, p in [
+            ("Startup crash.log", str(globals().get("_LOG_PATH", ""))),
+            ("Preview debug log", str(_preview_log_path()) if "_preview_log_path" in globals() else ""),
+        ]:
+            if p and os.path.isfile(p):
+                found.append((os.path.getmtime(p), label, p))
+        return found
+
+    def refresh_logs(self):
+        self.log_combo.blockSignals(True)
+        self.log_combo.clear()
+        logs = self._discover_logs()
+        if not logs:
+            self.log_combo.addItem("(No crash logs found)", "")
+            self.viewer.setPlainText("No FFmpeg crash logs or startup crash logs were found.")
+        else:
+            for _mt, label, path in logs:
+                self.log_combo.addItem(label, path)
+        self.log_combo.blockSignals(False)
+        if logs:
+            self._load_selected()
+
+    def _load_selected(self):
+        p = self.log_combo.currentData() or ""
+        if not p or not os.path.isfile(p):
+            return
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+            self.viewer.setPlainText(txt[-60000:] if len(txt) > 60000 else txt)
+        except Exception as e:
+            self.viewer.setPlainText(f"Could not read log:\n{p}\n\nError: {e}")
+
+    def _copy_log(self):
+        try:
+            QApplication.clipboard().setText(self.viewer.toPlainText())
+        except Exception:
+            pass
+
+    def _open_folder(self):
+        p = self.log_combo.currentData() or tempfile.gettempdir()
+        folder = os.path.dirname(p) if os.path.isfile(p) else p
+        try:
+            if sys.platform == "win32":
+                os.startfile(folder)
+            else:
+                subprocess.Popen(["xdg-open", folder])
+        except Exception:
+            pass
+
+
 class RenderProgressDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Rendering Timeline")
-        self.setMinimumWidth(600)
-        # Removed WindowStaysOnTopHint so it doesn't block the QMessageBox
-        layout = QVBoxLayout(self)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
+        self.setMinimumWidth(640)
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #0b0c13;
+                border: 1px solid rgba(34, 211, 238, 0.45);
+                border-radius: 16px;
+            }
+        """)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 18, 20, 18)
+        outer.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        title_lbl = QLabel("FASTENCODE PRO  •  RENDER ENGINE")
+        title_lbl.setStyleSheet(
+            "color: #ffffff; font-size: 11px; font-weight: 700;"
+            " letter-spacing: 1.5px; font-family: 'Consolas', 'Courier New', monospace;"
+        )
+        hdr.addWidget(title_lbl)
+        hdr.addStretch()
+        live_badge = QLabel("ACTIVE")
+        live_badge.setStyleSheet(
+            "background: rgba(34,211,238,0.12); border: 1px solid rgba(34,211,238,0.4);"
+            " color: #22d3ee; border-radius: 10px; padding: 3px 10px;"
+            " font-size: 10px; font-weight: 700;"
+        )
+        hdr.addWidget(live_badge)
+        outer.addLayout(hdr)
 
         self.status_label = QLabel("Initializing render...")
-        self.status_label.setStyleSheet("font-weight: bold; color: #4ade80; font-size: 12pt;")
-        layout.addWidget(self.status_label)
+        self.status_label.setStyleSheet("font-weight: bold; color: #34d399; font-size: 12pt;")
+        outer.addWidget(self.status_label)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setStyleSheet("""
-            QProgressBar { border: 2px solid #4b5563; border-radius: 8px; background-color: #1f2937;
-                text-align: center; font-size: 11pt; color: white; min-height: 35px; }
-            QProgressBar::chunk { background-color: #4ade80; border-radius: 6px; }
+            QProgressBar {
+                border: 1px solid rgba(255,255,255,0.12);
+                border-radius: 8px;
+                background-color: #111827;
+                text-align: center;
+                font-size: 10pt;
+                font-weight: bold;
+                color: white;
+                min-height: 30px;
+            }
+            QProgressBar::chunk {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #06b6d4, stop:1 #10b981);
+                border-radius: 7px;
+            }
         """)
-        layout.addWidget(self.progress_bar)
+        outer.addWidget(self.progress_bar)
 
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
-        self.log_text.setMaximumHeight(250)
-        self.log_text.setStyleSheet("background: #0f1419; color: #00d9ff; font-family: 'Courier New', monospace; font-size: 10pt; padding: 5px;")
-        layout.addWidget(self.log_text)
+        self.log_text.setMaximumHeight(240)
+        self.log_text.setStyleSheet(
+            "background: #06070c; color: #22d3ee; border: 1px solid rgba(255,255,255,0.08);"
+            " border-radius: 10px; font-family: 'Consolas', 'Courier New', monospace;"
+            " font-size: 9.5pt; padding: 8px;"
+        )
+        outer.addWidget(self.log_text)
 
         btn_layout = QHBoxLayout()
+        self.install_opencv_btn = QPushButton("Auto-Install OpenCV")
+        self.install_opencv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.install_opencv_btn.setStyleSheet(
+            "QPushButton { background: rgba(34,211,238,0.16); color: #22d3ee;"
+            " border: 1px solid rgba(34,211,238,0.55); padding: 8px 16px;"
+            " font-size: 10pt; font-weight: bold; border-radius: 10px; }"
+            "QPushButton:hover { background: rgba(34,211,238,0.32); color: white; }"
+        )
+        try:
+            self.install_opencv_btn.setVisible(not fx_face_available())
+        except Exception:
+            self.install_opencv_btn.setVisible(False)
+        self.install_opencv_btn.clicked.connect(
+            lambda: _fep_install_opencv_headless(
+                self,
+                on_done=lambda _ok, _m: self.install_opencv_btn.setVisible(not fx_face_available())
+            )
+        )
+        btn_layout.addWidget(self.install_opencv_btn)
+        self.view_logs_btn = QPushButton("View Crash Logs")
+        self.view_logs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.view_logs_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.08); color: #e2e8f0;"
+            " border: 1px solid rgba(255,255,255,0.18); padding: 8px 16px;"
+            " font-size: 10pt; font-weight: bold; border-radius: 10px; }"
+            "QPushButton:hover { border-color: #22d3ee; color: #22d3ee; }"
+        )
+        self.view_logs_btn.clicked.connect(lambda: _FepLogViewerDialog(self).exec())
+        btn_layout.addWidget(self.view_logs_btn)
         btn_layout.addStretch()
         self.cancel_btn = QPushButton("Cancel Render")
-        self.cancel_btn.setStyleSheet("background-color: #ef4444; color: white; padding: 8px 20px; font-size: 11pt; font-weight: bold; border-radius: 6px;")
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(239,68,68,0.18); color: #fca5a5;"
+            " border: 1px solid rgba(239,68,68,0.5); padding: 8px 20px;"
+            " font-size: 10.5pt; font-weight: bold; border-radius: 10px; }"
+            "QPushButton:hover { background-color: #ef4444; color: white; }"
+        )
         btn_layout.addWidget(self.cancel_btn)
-        layout.addLayout(btn_layout)
+        outer.addLayout(btn_layout)
+        _fep_apply_glow(self.progress_bar, "#22d3ee", blur=14, alpha=70)
+
+    def reject(self):
+        # Ignore Escape so users don't accidentally dismiss a live render without Cancel
+        pass
+
+    def showEvent(self, event):
+        try:
+            super().showEvent(event)
+            p = self.parentWidget()
+            if p is not None:
+                pg = p.frameGeometry()
+                self.move(
+                    pg.x() + max(0, (pg.width() - self.width()) // 2),
+                    pg.y() + max(0, (pg.height() - self.height()) // 2),
+                )
+        except Exception:
+            super().closeEvent(event)
 
 
 
@@ -6938,9 +14205,21 @@ class ExportPanelWidget(QScrollArea):
         hw_group.setStyleSheet("background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 16px;")
         hw_layout = QVBoxLayout(hw_group)
         hw_layout.setContentsMargins(12, 12, 12, 12)
+        hw_hdr_row = QHBoxLayout()
         hw_label = QLabel("HARDWARE ACCELERATION")
         hw_label.setStyleSheet("font-size: 11px; font-weight: 500; color: rgba(255,255,255,0.4);")
-        hw_layout.addWidget(hw_label)
+        hw_hdr_row.addWidget(hw_label)
+        hw_hdr_row.addStretch()
+        self.autodetect_hw_btn = QPushButton("Auto-Detect Hardware")
+        self.autodetect_hw_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.autodetect_hw_btn.setStyleSheet(
+            "QPushButton { padding: 3px 10px; border-radius: 6px; font-size: 10px; font-weight: 600; "
+            "background: rgba(0,229,255,0.12); color: #00e5ff; border: 1px solid rgba(0,229,255,0.35); }"
+            "QPushButton:hover { background: rgba(0,229,255,0.22); }"
+        )
+        self.autodetect_hw_btn.clicked.connect(self._autodetect_hardware)
+        hw_hdr_row.addWidget(self.autodetect_hw_btn)
+        hw_layout.addLayout(hw_hdr_row)
         
         gpu_name = app.hw_caps.get('gpu_name', 'Unknown GPU') if app.hw_caps else 'Unknown GPU'
         has_nvenc = app.hw_caps.get('nvenc_hevc', False) or app.hw_caps.get('nvenc_h264', False) if app.hw_caps else False
@@ -7035,11 +14314,12 @@ class ExportPanelWidget(QScrollArea):
         # FPS
         self.fps_combo = QComboBox()
         self.fps_combo.addItems([
+            "Source Match (Original FPS)",
             "23.976 fps (Cinematic)", "24.0 fps (Film)", "25.0 fps (PAL)",
             "29.97 fps (NTSC)", "30.0 fps (Standard)", "50.0 fps (High-Motion PAL)",
             "59.94 fps", "60.0 fps (Smooth High-Motion)", "120.0 fps (HFR)"
         ])
-        self.fps_combo.setCurrentIndex(7)
+        self.fps_combo.setCurrentIndex(8)
         self.fps_combo.setStyleSheet("background: #0f0f14; border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; padding: 6px; color: white; font-size: 11px;")
         res_layout.addWidget(QLabel("Frame Rate:"))
         res_layout.addWidget(self.fps_combo)
@@ -7325,10 +14605,7 @@ class ExportPanelWidget(QScrollArea):
         self.gpu_check.setChecked(True)
         self.gpu_decode_check = QCheckBox("Enable Hardware Decoding (NVDEC/AMF/QSV)")
         self.gpu_decode_check.setChecked(True)
-        self.gpu_composite_check = QCheckBox("Enable Full GPU Compositing (TURBO - stays in VRAM)")
-        self.gpu_composite_check.setChecked(True)
-        self.gpu_composite_check.setStyleSheet("color: #00ff88; font-weight: bold;")
-        for chk in [self.gpu_check, self.gpu_decode_check, self.gpu_composite_check]:
+        for chk in [self.gpu_check, self.gpu_decode_check]:
             chk.setStyleSheet("color: rgba(255,255,255,0.8); font-size: 11px;")
             gpu_layout.addWidget(chk)
 
@@ -7397,26 +14674,74 @@ class ExportPanelWidget(QScrollArea):
         except Exception:
             pass
 
+    def _set_bitrate_controls_enabled(self, enabled):
+        try:
+            self.bitrate_slider.setEnabled(bool(enabled))
+            self.bitrate_spin.setEnabled(bool(enabled))
+        except Exception:
+            pass
+
+    def _autodetect_hardware(self):
+        try:
+            caps = detect_hardware_capabilities()
+            self.hw_caps = caps
+            if hasattr(self, 'app') and self.app is not None:
+                self.app.hw_caps = caps
+            self.codec_options = get_codec_display_list(caps)
+            prev_cid = None
+            cur_idx = self.codec_combo.currentIndex()
+            if 0 <= cur_idx < self.codec_combo.count():
+                prev_cid = self.codec_combo.itemData(cur_idx)
+            self.codec_combo.blockSignals(True)
+            self.codec_combo.clear()
+            restore_idx = 0
+            for i, (label, cid) in enumerate(self.codec_options):
+                self.codec_combo.addItem(label, cid)
+                if cid == prev_cid:
+                    restore_idx = i
+                elif prev_cid is None and cid == 'hevc_nvenc':
+                    restore_idx = i
+            self.codec_combo.setCurrentIndex(restore_idx)
+            self.codec_combo.blockSignals(False)
+            self._update_export_btn()
+            found = []
+            if caps.get('nvidia'): found.append('NVIDIA')
+            if caps.get('amd'): found.append('AMD')
+            if caps.get('intel'): found.append('Intel')
+            summary = ', '.join(found) if found else 'CPU only'
+            QMessageBox.information(
+                self, 'Auto-Detect Hardware',
+                f'Detected encoders: {summary}\nAvailable codecs updated ({len(self.codec_options)} options).'
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, 'Auto-Detect Hardware', f'Hardware detection failed: {exc}')
+
     def _on_rate_control_changed(self, idx):
         rc_map = {0: 'cbr', 1: 'vbr', 2: 'abr', 3: 'cqp', 4: 'lossless'}
         rc = rc_map.get(idx, 'cbr')
         is_cqp = rc == 'cqp'
         is_lossless = rc == 'lossless'
         self.cqp_widget.setVisible(is_cqp or is_lossless)
+        self._set_bitrate_controls_enabled(not (is_cqp or is_lossless))
         if rc == 'lossless':
             self.cqp_spin.setValue(0)
+            self.cqp_spin.setEnabled(False)
             self.cqp_label.setText("Lossless archive (QP 0) - huge files")
             # FIX: Deselect all CBR presets when lossless selected - was leaving CBR100 highlighted
             for btn in self.preset_btns:
                 btn.setChecked(False)
+            self._update_export_btn()
         elif rc == 'cqp':
+            self.cqp_spin.setEnabled(True)
             # CQP - deselect CBR presets unless it's CQP 18 preset
             if self.cqp_spin.value() != 18:
                 for btn in self.preset_btns:
                     # Keep CQP preset highlighted only if QP 18
                     if "CQP" not in btn.text():
                         btn.setChecked(False)
+            self._update_export_btn()
         else:
+            self.cqp_spin.setEnabled(True)
             # CBR/VBR/ABR - if current bitrate matches a preset, highlight it, else deselect all
             current_mbps = self.bitrate_spin.value()
             matched = False
@@ -7473,13 +14798,17 @@ class ExportPanelWidget(QScrollArea):
         if rc == 'cqp':
             self._syncing = True
             self.cqp_spin.setValue(18)
+            self.cqp_spin.setEnabled(True)
             self.cqp_widget.setVisible(True)
+            self._set_bitrate_controls_enabled(False)
             self.cqp_label.setText("QP 18 (visually lossless)")
             self._syncing = False
         elif rc == 'lossless':
             self._syncing = True
             self.cqp_spin.setValue(0)
+            self.cqp_spin.setEnabled(False)
             self.cqp_widget.setVisible(True)
+            self._set_bitrate_controls_enabled(False)
             self.cqp_label.setText("Lossless archive (QP 0) - huge files")
             self._syncing = False
         else:
@@ -7488,6 +14817,8 @@ class ExportPanelWidget(QScrollArea):
             self.bitrate_slider.setValue(mbps)
             self.bitrate_spin.setValue(mbps)
             self._last_bitrate_mbps = mbps
+            self.cqp_spin.setEnabled(True)
+            self._set_bitrate_controls_enabled(True)
             self.cqp_widget.setVisible(False)
             self._syncing = False
         # Instagram preset handling
@@ -7557,7 +14888,7 @@ class ExportPanelWidget(QScrollArea):
         codec_map = {i: cid for i, (_, cid) in enumerate(self.codec_options)}
         audio_map = {0: "aac", 1: "pcm_s24le", 2: "flac", 3: "aac", 4: "copy"}
         sample_map = {0: 48000, 1: 96000, 2: 44100}
-        fps_map = {0: 23.976, 1: 24.0, 2: 25.0, 3: 29.97, 4: 30.0, 5: 50.0, 6: 59.94, 7: 60.0, 8: 120.0}
+        fps_map = {0: 0.0, 1: 23.976, 2: 24.0, 3: 25.0, 4: 29.97, 5: 30.0, 6: 50.0, 7: 59.94, 8: 60.0, 9: 120.0}
         rc = self._rate_control_value()
         
         # Resolution handling with Instagram fix
@@ -7575,9 +14906,9 @@ class ExportPanelWidget(QScrollArea):
             'audio_sample_rate': sample_map.get(self.sample_combo.currentIndex(), 48000),
             'use_gpu': self.gpu_check.isChecked(),
             'use_gpu_decode': self.gpu_decode_check.isChecked(),
-            'use_gpu_composite': self.gpu_composite_check.isChecked(),
+            'use_gpu_composite': False,
             'bitrate_mbps': self.bitrate_spin.value(),
-            'cq_value': self.cqp_spin.value() if rc == 'cqp' else 18,
+            'cq_value': 0 if rc == 'lossless' else (self.cqp_spin.value() if rc == 'cqp' else 18),
             'prores_profile': self.prores_profile_combo.currentIndex(),
             'export_target_index': self.nvenc_target_combo.currentIndex(),
             'rate_control': rc,
@@ -7618,18 +14949,53 @@ class ExportWindow(QDialog):
         # Small minimums: the panel scrolls, so the window must never force
         # itself maximized on short screens (which would cover the main
         # window and make edge docking unreachable).
-        self.setMinimumSize(320, 480)
+        self.setMinimumSize(360, 520)
+        self._drag_pos = None
         self.setWindowFlags(
-            Qt.WindowType.Window |
-            Qt.WindowType.WindowTitleHint |
-            Qt.WindowType.WindowSystemMenuHint |
-            Qt.WindowType.WindowMinMaxButtonsHint |
-            Qt.WindowType.WindowCloseButtonHint
+            Qt.WindowType.FramelessWindowHint |
+            Qt.WindowType.Dialog
         )
-        self.setStyleSheet("QDialog { background: #0b0b0f; }")
+        self.setStyleSheet(
+            "QDialog { background: #0b0c13; border: 1px solid rgba(34,211,238,0.38);"
+            " border-radius: 16px; }"
+        )
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(1, 1, 1, 1)
         layout.setSpacing(0)
+
+        # Integrated frameless header (no OS close/minimize/title bar chrome)
+        hdr_bar = QWidget()
+        hdr_bar.setFixedHeight(42)
+        hdr_bar.setStyleSheet(
+            "background: #0d0f18; border-bottom: 1px solid rgba(255,255,255,0.08);"
+            " border-top-left-radius: 15px; border-top-right-radius: 15px;"
+        )
+        hdr_lay = QHBoxLayout(hdr_bar)
+        hdr_lay.setContentsMargins(14, 0, 10, 0)
+        hdr_title = QLabel("FASTENCODE PRO  •  EXPORT")
+        hdr_title.setStyleSheet(
+            "color: rgba(255,255,255,0.9); font-size: 11px; font-weight: 700;"
+            " letter-spacing: 1.4px; font-family: 'Consolas', 'Courier New', monospace;"
+            " background: transparent; border: none;"
+        )
+        hdr_lay.addWidget(hdr_title)
+        hdr_lay.addStretch()
+        self.close_card_btn = QPushButton("✕")
+        self.close_card_btn.setToolTip("Hide Export Panel")
+        self.close_card_btn.setFixedSize(26, 26)
+        self.close_card_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_card_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.06); color: rgba(255,255,255,0.75);"
+            " border: 1px solid rgba(255,255,255,0.12); border-radius: 13px;"
+            " font-size: 12px; font-weight: bold; }"
+            "QPushButton:hover { background: rgba(239,68,68,0.85); color: white;"
+            " border-color: rgba(239,68,68,0.9); }"
+        )
+        self.close_card_btn.clicked.connect(self.hide)
+        hdr_lay.addWidget(self.close_card_btn)
+        self._hdr_bar = hdr_bar
+        layout.addWidget(hdr_bar)
+
         panel.setParent(self)
         layout.addWidget(panel, stretch=1)
         restored = False
@@ -7659,6 +15025,44 @@ class ExportWindow(QDialog):
             pass
         try:
             super().hideEvent(event)
+        except Exception:
+            pass
+
+    def mousePressEvent(self, event):
+        try:
+            if event.button() == Qt.MouseButton.LeftButton and hasattr(self, '_hdr_bar'):
+                if self._hdr_bar.geometry().contains(event.position().toPoint()):
+                    self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                    event.accept()
+                    return
+        except Exception:
+            pass
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        try:
+            if self._drag_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+                self.move(event.globalPosition().toPoint() - self._drag_pos)
+                event.accept()
+                return
+        except Exception:
+            pass
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
+
+    def showEvent(self, event):
+        try:
+            super().showEvent(event)
+            p = self.parentWidget()
+            if p is not None and not self.isVisible():
+                pg = p.frameGeometry()
+                self.move(
+                    pg.x() + max(0, (pg.width() - self.width()) // 2),
+                    pg.y() + max(0, (pg.height() - self.height()) // 2),
+                )
         except Exception:
             pass
 
@@ -7956,7 +15360,8 @@ class FastEncodeProApp(QMainWindow):
         self.setTabPosition(Qt.DockWidgetArea.AllDockWidgetAreas, QTabWidget.TabPosition.North)
         # Keep minimum size but don't force fixed aspect that breaks docking
         self.setMinimumSize(1100, 700)
-        self.setWindowTitle(f"FastEncode Pro v{__version__} - v15 TEST BUILD - 2026 Glass Edition")
+        _rel_lbl = str(globals().get("RELEASE_LABEL", "") or "").strip()
+        self.setWindowTitle(f"FastEncode Pro v{__version__}" + (f" - {_rel_lbl}" if _rel_lbl else ""))
         # Screen geometry - FIXED for maximized zoom bug
         # Don't force geometry if session wants maximized, use resize + move instead of setGeometry
         screen = QApplication.primaryScreen()
@@ -7982,6 +15387,9 @@ class FastEncodeProApp(QMainWindow):
         self.current_media = None
         self.video_widget = None
         self._fs_dialog = None
+        # External (voiceover/music) mpv tracks added for the current EDL.
+        self._edl_vo_added = 0
+        self._edl_vo_files = []
         # R74: in-place fullscreen auto-hide (idle) state
         self._fs_idle_hidden = False
         self._fs_chrome = None          # stash of widgets hidden while idle
@@ -7991,12 +15399,43 @@ class FastEncodeProApp(QMainWindow):
         self.timeline_duration = 0
         self.is_timeline_mode = False
         self._play_uses_timeline_edl = False
+        # R81: project FX stack, retry scanner and intro render state
+        self.fx_layers = []
+        self.current_project_path = None
+        self._autosave_dir = os.path.join(os.path.expanduser('~'), '.fastencode_pro')
+        self._autosave_fallback_path = os.path.join(self._autosave_dir, 'autosave.fep')
+        self._undo_history = []
+        self._redo_history = []
+        self._restoring_history = False
+        self._live_autosave_timer = QTimer(self)
+        self._live_autosave_timer.setSingleShot(True)
+        self._live_autosave_timer.setInterval(900)
+        self._live_autosave_timer.timeout.connect(self._perform_live_autosave)
+        self._undo_snap_timer = QTimer(self)
+        self._undo_snap_timer.setSingleShot(True)
+        self._undo_snap_timer.setInterval(450)
+        self._undo_snap_timer.timeout.connect(self._commit_undo_snapshot)
+        self._fx_preview_sig = None
+        self._fx_face_jobs = {}
+        self._fx_face_thread = None
+        self._fx_gpu_mask_cache = {}
+        self._intro_thread = None
+        self._intro_progress = None
         self.dwell_filter = DwellClickFilter(self)
         # R76: app-wide wheel guard - scrolling must never change a setting
         self._wheel_guard = _AppWheelGuard(self)
         QApplication.instance().installEventFilter(self._wheel_guard)
         self.hw_caps = detect_hardware_capabilities()
         self.app_settings = QSettings("FastEncodePro", "App2026ExactV2")
+        # Build identity: the single fastest way to tell a stale packaged
+        # build from the one being edited. Frozen EXEs bundle their own code,
+        # so a preview fix only reaches them after a rebuild.
+        try:
+            _fep_log('[fep-preview] runtime build %s | version %s | frozen=%s | exe=%s | source=%s' % (
+                FEP_PREVIEW_BUILD, __version__, getattr(sys, 'frozen', False),
+                getattr(sys, 'executable', '?'), os.path.abspath(__file__)))
+        except Exception:
+            pass
         try:
             _ensure_preview_mode_default()
         except Exception:
@@ -8091,9 +15530,9 @@ class FastEncodeProApp(QMainWindow):
         title_row.addWidget(ver_badge)
         title_row.addStretch()
         title_col.addLayout(title_row)
-        sub_label = QLabel("project_ultrawide_4K_v3.feproj • autosaved")
-        sub_label.setStyleSheet("font-size: 10px; color: rgba(255,255,255,0.4);")
-        title_col.addWidget(sub_label)
+        self.sub_label = QLabel("Unsaved project • live autosave ready")
+        self.sub_label.setStyleSheet("font-size: 10px; color: rgba(255,255,255,0.55);")
+        title_col.addWidget(self.sub_label)
         top_layout.addLayout(title_col)
 
         self.top_tabs = QWidget()
@@ -8120,6 +15559,34 @@ class FastEncodeProApp(QMainWindow):
         if "TIMELINE" not in self.tab_buttons:
             self.tab_buttons["TIMELINE"] = self.tab_buttons.get("Cut")
         top_layout.addWidget(self.top_tabs)
+        _hist_btn_css = (
+            "QPushButton { background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.12); "
+            "border-radius: 16px; padding: 6px 12px; font-size: 12px; font-weight: 600; color: white; } "
+            "QPushButton:hover:enabled { background: rgba(255,255,255,0.16); } "
+            "QPushButton:disabled { color: rgba(255,255,255,0.28); border-color: rgba(255,255,255,0.05); }"
+        )
+        self.undo_btn = QPushButton("↶ Undo")
+        self.undo_btn.setFixedHeight(32)
+        self.undo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.undo_btn.setStyleSheet(_hist_btn_css)
+        self.undo_btn.setToolTip("Undo last change (Ctrl+Z)")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self.undo_project_action)
+        self.redo_btn = QPushButton("↷ Redo")
+        self.redo_btn.setFixedHeight(32)
+        self.redo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.redo_btn.setStyleSheet(_hist_btn_css)
+        self.redo_btn.setToolTip("Redo last undone change (Ctrl+Y)")
+        self.redo_btn.setEnabled(False)
+        self.redo_btn.clicked.connect(self.redo_project_action)
+        top_layout.addWidget(self.undo_btn)
+        top_layout.addWidget(self.redo_btn)
+        try:
+            from PyQt6.QtGui import QShortcut, QKeySequence
+            QShortcut(QKeySequence.StandardKey.Undo, self, self.undo_project_action)
+            QShortcut(QKeySequence.StandardKey.Redo, self, self.redo_project_action)
+        except Exception:
+            pass
         top_layout.addStretch()
 
         gpu_widget = QWidget()
@@ -8279,6 +15746,8 @@ class FastEncodeProApp(QMainWindow):
         self.video_widget.positionChanged.connect(self._on_position_changed)
         self.video_widget.durationChanged.connect(self._on_duration_changed)
         self.video_widget.fileLoaded.connect(self._on_preview_file_loaded)
+        self.video_widget.playbackStateChanged.connect(self._on_playback_state_changed)
+        self.video_widget.seeked.connect(self._on_preview_seeked)
         # --- overlays (children of video_stack, raised) ---
         self.rec_badge = QLabel("REC • 4K HDR")
         self.rec_badge.setStyleSheet("background: rgba(0,0,0,0.6); border: 1px solid rgba(255,255,255,0.1); border-radius: 10px; padding: 4px 8px; font-size: 10px; color: white;")
@@ -8650,6 +16119,72 @@ class FastEncodeProApp(QMainWindow):
                 pass
 
 
+    def _prerender_gpu_fx_for_export(self, settings, render_dialog=None):
+        """Pre-render sparkle/shooting GPU shader loops on the GUI thread using the preview GL context."""
+        layers = [l for l in (settings.get('video_fx_layers') or [])
+                  if isinstance(l, dict) and l.get('preset') in ('sparkle', 'shooting')]
+        if not layers:
+            return
+        try:
+            self.status_label.setText("Pre-rendering GPU FX shader...")
+            QApplication.processEvents()
+        except Exception:
+            pass
+        try:
+            glw = getattr(getattr(self, 'video_widget', None), '_gl_widget', None)
+            if glw is not None and not getattr(glw, 'fx_gpu_available', lambda: False)():
+                glw = None
+            surf = None
+            if glw is None:
+                from PyQt6.QtGui import QOffscreenSurface, QSurfaceFormat
+                fmt = QSurfaceFormat()
+                fmt.setRenderableType(QSurfaceFormat.RenderableType.OpenGL)
+                fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CompatibilityProfile)
+                surf = QOffscreenSurface()
+                surf.setFormat(fmt)
+                surf.create()
+                if not surf.isValid():
+                    return
+            _res_idx = int(settings.get('export_res_index', 0) or 0)
+            _res_map = {1: (1920, 1080), 2: (2560, 1440), 3: (3840, 2160),
+                        4: (3840, 1600), 5: (5120, 2880), 6: (7680, 4320),
+                        7: (1080, 1080), 8: (1080, 1350)}
+            w, h = _res_map[_res_idx] if _res_idx in _res_map else self._project_canvas_size()
+            fps = float(settings.get('timeline_fps', 60.0) or getattr(self, '_auto_source_fps', 60.0) or 60.0)
+            dur = float(self.timeline.get_timeline_duration() or 20.0)
+            tmp_dir = tempfile.mkdtemp(prefix='fastencode_fx_', dir=str(_temp_root_from_settings(settings)))
+            out_map = {}
+            self._fx_prerender_cancelled = False
+            def _on_fx_prog(done, total):
+                pct = int(100 * done / max(1, total))
+                msg = f"Pre-rendering Star FX ({done}/{total} frames)..."
+                try:
+                    self.status_label.setText(msg)
+                    if render_dialog is not None:
+                        render_dialog.status_label.setText(msg)
+                        render_dialog.progress_bar.setValue(pct)
+                except Exception:
+                    pass
+            for idx, layer in enumerate(layers):
+                if self._fx_prerender_cancelled:
+                    break
+                dest = os.path.join(tmp_dir, f'fx_{idx}.mkv')
+                ok, _ = render_gpu_fx_clip(
+                    layer, surf, w, h, fps, dur, dest,
+                    log=self.append_log, gl_widget=glw,
+                    progress_cb=_on_fx_prog,
+                    cancel_check=lambda: getattr(self, '_fx_prerender_cancelled', False),
+                )
+                if ok:
+                    out_map[str(layer.get('id'))] = dest
+            if out_map:
+                settings['_gpu_fx_prerendered'] = out_map
+                settings['_fx_tmp_dir'] = tmp_dir
+            else:
+                _remove_render_temp_dir(tmp_dir)
+        except Exception:
+            pass
+
     def direct_export_from_panel(self, settings_override):
         print("direct_export_from_panel called")
         if not self.timeline.clips:
@@ -8689,9 +16224,30 @@ class FastEncodeProApp(QMainWindow):
                 base_settings.update(settings_override)
         except Exception as e:
             print(f"Settings update failed: {e}")
+        # R78b: a bare filename typed into the (non-native) save dialog would
+        # reach ffmpeg with no extension - "Unable to choose an output format
+        # for 'E:/2'" - killing every pass on the final file. Append the
+        # proper extension for the chosen settings.
+        try:
+            output_file = ensure_export_extension(output_file, base_settings)
+        except Exception as e:
+            print(f"Extension append failed: {e}")
         try:
             self.render_dialog = RenderProgressDialog(self)
-            self.render_dialog.cancel_btn.clicked.connect(self.stop_timeline_export)
+            def _cancel_export_or_fx():
+                self._fx_prerender_cancelled = True
+                self.stop_timeline_export()
+            self.render_dialog.cancel_btn.clicked.connect(_cancel_export_or_fx)
+            self.render_dialog.show()
+            QApplication.processEvents()
+            try:
+                self._prerender_gpu_fx_for_export(base_settings, render_dialog=self.render_dialog)
+            except Exception:
+                pass
+            if getattr(self, '_fx_prerender_cancelled', False):
+                self.render_dialog.close()
+                self.status_label.setText("Export cancelled.")
+                return
             for btn_name in ['export_timeline_btn', 'stop_export_btn', 'export_btn']:
                 try:
                     if hasattr(self, btn_name):
@@ -8750,29 +16306,117 @@ class FastEncodeProApp(QMainWindow):
         icons_inner = QVBoxLayout(icons_container)
         icons_inner.setContentsMargins(4,4,4,4)
         icons_inner.setSpacing(6)
-        # EXACT HTML: 6 tools, first active white pill with shadow
-        for idx, (icon_text, tip) in enumerate([("➤", "Pointer"), ("✂", "Cut"), ("T", "Text"), ("✦", "FX"), ("♪", "Audio"), ("▤", "Layers")]):
-            btn = QPushButton(icon_text)
-            btn.setFixedSize(36,36)
+        # Wire left tool rail buttons to real FastEncode Pro features with crisp SVG vector icons
+        self._rail_buttons = {}
+        def _set_rail_active(active_key):
+            for _k, _b in self._rail_buttons.items():
+                is_active = (_k == active_key)
+                _ic = _fep_svg_icon(_k, "#06070c" if is_active else "#94a3b8", 17)
+                if not _ic.isNull():
+                    _b.setIcon(_ic)
+                    _b.setIconSize(QSize(17, 17))
+                if is_active:
+                    _b.setStyleSheet(
+                        "QPushButton { background: #ffffff; color: #06070c; border-radius: 12px;"
+                        " font-size: 14px; font-weight: bold; border: 1px solid #ffffff; }"
+                    )
+                    _fep_apply_glow(_b, "#e2e8f0", blur=14, alpha=85)
+                else:
+                    _b.setGraphicsEffect(None)
+                    _b.setStyleSheet(
+                        "QPushButton { background: transparent; color: #94a3b8;"
+                        " border-radius: 12px; font-size: 14px; border: 1px solid transparent; }"
+                        "QPushButton:hover { color: #ffffff; background: rgba(34,211,238,0.12);"
+                        " border-color: rgba(34,211,238,0.28); }"
+                    )
+        self._set_rail_active = _set_rail_active
+
+        def _rail_toggle_dock(dock_attr, key):
+            _set_rail_active(key)
+            dock = getattr(self, dock_attr, None)
+            if dock is not None:
+                dock.setVisible(not dock.isVisible())
+                if dock.isVisible():
+                    dock.raise_()
+
+        def _on_rail_pointer():
+            _set_rail_active("pointer")
+            tl_dock = getattr(self, "timeline_dock", None)
+            if tl_dock is not None:
+                tl_dock.setVisible(True)
+                tl_dock.raise_()
+
+        def _on_rail_cut():
+            _set_rail_active("cut")
+            self.split_selected_at_playhead()
+
+        def _on_rail_text():
+            _set_rail_active("text")
+            self.add_text_overlay()
+
+        def _on_rail_fx():
+            _set_rail_active("fx")
+            self.open_fx_studio()
+
+        def _on_rail_music():
+            _set_rail_active("music")
+            self.open_music_library()
+
+        rail_specs = [
+            ("pointer", "➤", "Select / Timeline", _on_rail_pointer),
+            ("cut",     "✂", "Split Clip at Playhead", _on_rail_cut),
+            ("text",    "T", "Add Text Overlay / Lower Third", _on_rail_text),
+            ("fx",      "✦", "FX Studio", _on_rail_fx),
+            ("audio",   "♪", "Toggle Audio Mixer", lambda: _rail_toggle_dock("audio_mixer_dock", "audio")),
+            ("music",   "♫", "Music Library", _on_rail_music),
+            ("layers",  "▤", "Toggle Inspector / Layers", lambda: _rail_toggle_dock("inspector_dock", "layers")),
+        ]
+        for key, fallback_text, tip, handler in rail_specs:
+            btn = QPushButton("" if _HAVE_QTSVG else fallback_text)
+            btn.setFixedSize(36, 36)
             btn.setToolTip(tip)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            if idx == 0:
-                btn.setStyleSheet("background: white; color: black; border-radius: 12px; font-size: 15px; font-weight: bold; border: 1px solid white;")
-            else:
-                btn.setStyleSheet("background: transparent; color: rgba(255,255,255,0.4); border-radius: 12px; font-size: 15px; border: 1px solid transparent;")
+            btn.clicked.connect(handler)
+            if key == "music":
+                self.music_library_nav_btn = btn
+            self._rail_buttons[key] = btn
             icons_inner.addWidget(btn)
+        _set_rail_active("pointer")
         icon_layout.addWidget(icons_container)
         icon_layout.addStretch()
-        film = QLabel("🎬")
-        film.setFixedSize(36,36)
-        film.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        film.setStyleSheet("background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 18px; font-size: 14px;")
-        icon_layout.addWidget(film)
-        avatar = QLabel("A")
-        avatar.setFixedSize(36,36)
-        avatar.setStyleSheet("background: white; color: black; border-radius: 18px; font-weight: bold; font-size: 10px;")
-        avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_layout.addWidget(avatar)
+
+        # Bottom circular SVG buttons: Media Pool toggle & Dwell Clicking toggle
+        self.media_pool_rail_btn = QPushButton("" if _HAVE_QTSVG else "M")
+        self.media_pool_rail_btn.setFixedSize(36, 36)
+        self.media_pool_rail_btn.setToolTip("Toggle Media Pool")
+        self.media_pool_rail_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        _ic_media = _fep_svg_icon("media", "#cbd5e1", 17)
+        if not _ic_media.isNull():
+            self.media_pool_rail_btn.setIcon(_ic_media)
+            self.media_pool_rail_btn.setIconSize(QSize(17, 17))
+        self.media_pool_rail_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.10);"
+            " border-radius: 18px; color: #cbd5e1; }"
+            "QPushButton:hover { background: rgba(34,211,238,0.16); border-color: rgba(34,211,238,0.45); }"
+        )
+        self.media_pool_rail_btn.clicked.connect(lambda: _rail_toggle_dock("media_library_dock", "media"))
+        icon_layout.addWidget(self.media_pool_rail_btn)
+
+        self.dwell_rail_btn = QPushButton("" if _HAVE_QTSVG else "A")
+        self.dwell_rail_btn.setFixedSize(36, 36)
+        self.dwell_rail_btn.setToolTip("Toggle Dwell Clicking (Accessibility)")
+        self.dwell_rail_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        _ic_dwell = _fep_svg_icon("dwell", "#cbd5e1", 17)
+        if not _ic_dwell.isNull():
+            self.dwell_rail_btn.setIcon(_ic_dwell)
+            self.dwell_rail_btn.setIconSize(QSize(17, 17))
+        self.dwell_rail_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.06); color: #cbd5e1;"
+            " border: 1px solid rgba(255,255,255,0.14); border-radius: 18px; }"
+            "QPushButton:hover { background: rgba(34,211,238,0.16); border-color: rgba(34,211,238,0.45); }"
+        )
+        self.dwell_rail_btn.clicked.connect(self._dwell_button_toggled)
+        icon_layout.addWidget(self.dwell_rail_btn)
         self.icon_bar_dock.setWidget(icon_bar_widget)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.icon_bar_dock)
 
@@ -8797,26 +16441,64 @@ class FastEncodeProApp(QMainWindow):
         self.count_badge.setStyleSheet("background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 4px 8px; font-size: 10px; color: rgba(255,255,255,0.5);")
         media_header.addWidget(self.count_badge)
         media_layout.addLayout(media_header)
-        self.media_list = QListWidget()
+        class _MediaDragList(QListWidget):
+            def __init__(self, owner):
+                super().__init__()
+                self._owner = owner
+                self.setDragEnabled(True)
+            def mimeData(self, items):
+                md = super().mimeData(items)
+                if items:
+                    row = self.row(items[0])
+                    if 0 <= row < len(self._owner.media_library):
+                        fp = self._owner.media_library[row].file_path
+                        md.setData("application/x-fep-media", fp.encode("utf-8"))
+                        md.setText(fp)
+                return md
+        self.media_list = _MediaDragList(self)
         self.media_list.setStyleSheet(self.list_style())
         self.media_list.setMinimumHeight(200)
+        # Keep the list readable at normal dock widths. Music has its own
+        # full-width row below Add/Remove, so a narrow saved dock cannot hide
+        # the music entry even if the list scrolls horizontally.
         self.media_list.setMinimumWidth(220)
         self.media_list.itemClicked.connect(self.on_media_selected)
         media_layout.addWidget(self.media_list, stretch=1)
-        lib_buttons = QHBoxLayout()
+        # Narrow docks must still show the Music button. The old single
+        # row (Add Media + Music + Remove) clipped it at the saved 180px
+        # width, so Add/Remove share the top row and Music gets its own
+        # full-width row below them.
+        lib_buttons = QVBoxLayout()
+        lib_buttons.setSpacing(6)
+        lib_top = QHBoxLayout()
+        lib_top.setSpacing(6)
         add_media_btn = QPushButton("➕ Add Media")
         add_media_btn.setStyleSheet(self.button_style("#00ff88"))
         add_media_btn.setMinimumHeight(44)
         add_media_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         add_media_btn.clicked.connect(self.add_media_to_library)
-        lib_buttons.addWidget(add_media_btn)
+        lib_top.addWidget(add_media_btn, 1)
         remove_media_btn = QPushButton("➖")
         remove_media_btn.setStyleSheet(self.button_style("rgba(255,255,255,0.08)"))
         remove_media_btn.setMinimumHeight(44)
         remove_media_btn.setFixedWidth(44)
         remove_media_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        remove_media_btn.setToolTip("Remove selected media")
         remove_media_btn.clicked.connect(self.remove_from_library)
-        lib_buttons.addWidget(remove_media_btn)
+        lib_top.addWidget(remove_media_btn)
+        lib_top.addStretch()
+        lib_buttons.addLayout(lib_top)
+        self.music_library_btn = QPushButton("🎵 Music")
+        self.music_library_btn.setObjectName("music_library_btn")
+        self.music_library_btn.setStyleSheet(
+            self.button_style("#7df9ff")
+            + " QPushButton { text-align: left; padding-left: 12px; }")
+        self.music_library_btn.setMinimumHeight(40)
+        self.music_library_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.music_library_btn.setToolTip(
+            "Royalty-free music library (CC0) plus your own songs — no attribution needed")
+        self.music_library_btn.clicked.connect(self.open_music_library)
+        lib_buttons.addWidget(self.music_library_btn)
         media_layout.addLayout(lib_buttons)
         proj_row = QHBoxLayout()
         save_proj_btn = QPushButton("💾 Save")
@@ -9021,70 +16703,42 @@ class FastEncodeProApp(QMainWindow):
         self.export_window = ExportWindow(self, self.export_panel, self)
         self.export_window.hide()
 
-        # 4. AUDIO MIXER - FIXED
-        self.audio_mixer_dock = QDockWidget("AUDIO MIXER • FIXED", self)
+        # 4. AUDIO MIXER - DYNAMIC UNLIMITED TRACKS + LIVE METERS
+        self.audio_mixer_dock = QDockWidget("AUDIO MIXER", self)
         self.audio_mixer_dock.setObjectName("audio_mixer_dock")
         self.audio_mixer_dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
         self.audio_mixer_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable | QDockWidget.DockWidgetFeature.DockWidgetMovable | QDockWidget.DockWidgetFeature.DockWidgetFloatable)
-        self.audio_mixer_dock.setMinimumWidth(240)
+        self.audio_mixer_dock.setMinimumWidth(250)
         self.audio_mixer_dock.setMinimumHeight(200)
         mixer_widget = QWidget()
         mixer_widget.setStyleSheet("background: #0f0f14;")
         mixer_layout = QVBoxLayout(mixer_widget)
-        mixer_layout.setContentsMargins(12,12,12,12)
-        mixer_layout.setSpacing(12)
-        t1_box = QGroupBox("TRACK 1 • VO")
-        t1_box.setStyleSheet(self.groupbox_style())
-        t1_layout = QVBoxLayout(t1_box)
-        self.track1_meter = QProgressBar()
-        self.track1_meter.setRange(0, 100)
-        self.track1_meter.setValue(0)
-        self.track1_meter.setTextVisible(False)
-        self.track1_meter.setFixedHeight(8)
-        self.track1_meter.setStyleSheet("QProgressBar { background: #0a0a0e; border: 1px solid rgba(255,255,255,0.06); border-radius: 4px; } QProgressBar::chunk { background: #00ff88; border-radius: 3px; }")
-        t1_layout.addWidget(self.track1_meter)
-        t1_slider_row = QHBoxLayout()
-        self.track1_slider = QSlider(Qt.Orientation.Horizontal)
-        self.track1_slider.setRange(-60, 30)
-        self.track1_slider.setValue(0)
-        self.track1_slider.setStyleSheet(self.slider_style())
-        self.track1_slider.valueChanged.connect(self.update_clip_volume)
-        t1_slider_row.addWidget(self.track1_slider)
-        self.t1_val = QLabel("0 dB")
-        self.t1_val.setStyleSheet("font-family: Consolas, monospace; font-size: 10px; color: rgba(255,255,255,0.5); min-width: 40px;")
-        t1_slider_row.addWidget(self.t1_val)
-        t1_layout.addLayout(t1_slider_row)
-        self.track1_norm = QCheckBox("Normalize • Loudnorm")
-        self.track1_norm.setStyleSheet("color: #00ff88; font-size: 10px;")
-        self.track1_norm.stateChanged.connect(self.update_clip_volume)
-        t1_layout.addWidget(self.track1_norm)
-        mixer_layout.addWidget(t1_box)
-        t2_box = QGroupBox("TRACK 2 • MUSIC")
-        t2_box.setStyleSheet(self.groupbox_style())
-        t2_layout = QVBoxLayout(t2_box)
-        self.track2_meter = QProgressBar()
-        self.track2_meter.setRange(0, 100)
-        self.track2_meter.setValue(0)
-        self.track2_meter.setTextVisible(False)
-        self.track2_meter.setFixedHeight(8)
-        self.track2_meter.setStyleSheet("QProgressBar { background: #0a0a0e; border: 1px solid rgba(255,255,255,0.06); border-radius: 4px; } QProgressBar::chunk { background: #ff8a00; border-radius: 3px; }")
-        t2_layout.addWidget(self.track2_meter)
-        t2_slider_row = QHBoxLayout()
-        self.track2_slider = QSlider(Qt.Orientation.Horizontal)
-        self.track2_slider.setRange(-60, 30)
-        self.track2_slider.setValue(0)
-        self.track2_slider.setStyleSheet(self.slider_style())
-        self.track2_slider.valueChanged.connect(self.update_clip_volume)
-        t2_slider_row.addWidget(self.track2_slider)
-        self.t2_val = QLabel("0 dB")
-        self.t2_val.setStyleSheet("font-family: Consolas, monospace; font-size: 10px; color: rgba(255,255,255,0.5); min-width: 40px;")
-        t2_slider_row.addWidget(self.t2_val)
-        t2_layout.addLayout(t2_slider_row)
-        self.track2_norm = QCheckBox("Normalize • Loudnorm")
-        self.track2_norm.setStyleSheet("color: #00ff88; font-size: 10px;")
-        self.track2_norm.stateChanged.connect(self.update_clip_volume)
-        t2_layout.addWidget(self.track2_norm)
-        mixer_layout.addWidget(t2_box)
+        mixer_layout.setContentsMargins(10, 10, 10, 10)
+        mixer_layout.setSpacing(8)
+        mixer_hdr = QHBoxLayout()
+        mixer_hdr_lbl = QLabel("TRACK CHANNELS")
+        mixer_hdr_lbl.setStyleSheet("color: rgba(255,255,255,0.65); font-size: 10px; font-weight: 700; letter-spacing: 1px;")
+        mixer_hdr.addWidget(mixer_hdr_lbl)
+        mixer_hdr.addStretch()
+        self.mixer_track_count_lbl = QLabel("0 tracks")
+        self.mixer_track_count_lbl.setStyleSheet("color: #00ff88; font-size: 10px; font-family: Consolas, monospace;")
+        mixer_hdr.addWidget(self.mixer_track_count_lbl)
+        mixer_layout.addLayout(mixer_hdr)
+
+        self.mixer_scroll = QScrollArea()
+        self.mixer_scroll.setWidgetResizable(True)
+        self.mixer_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.mixer_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.mixer_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.mixer_strips_host = QWidget()
+        self.mixer_strips_host.setStyleSheet("background: transparent;")
+        self.mixer_strips_layout = QVBoxLayout(self.mixer_strips_host)
+        self.mixer_strips_layout.setContentsMargins(0, 0, 4, 0)
+        self.mixer_strips_layout.setSpacing(8)
+        self.mixer_strips_layout.addStretch()
+        self.mixer_scroll.setWidget(self.mixer_strips_host)
+        mixer_layout.addWidget(self.mixer_scroll, stretch=1)
+
         sync_row = QHBoxLayout()
         self.auto_sync_btn = QPushButton("🎯 Auto-Sync")
         self.auto_sync_btn.setStyleSheet(self.button_style("#a855f7"))
@@ -9096,9 +16750,31 @@ class FastEncodeProApp(QMainWindow):
         sync_row.addWidget(self.sync_status_label)
         sync_row.addStretch()
         mixer_layout.addLayout(sync_row)
-        mixer_layout.addStretch()
         self.audio_mixer_dock.setWidget(mixer_widget)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.audio_mixer_dock)
+
+        self.mixer_strips = {}  # key: ('v', stream_idx) or ('a', track_idx) -> widget dict
+        self._selected_mixer_key = None
+        self._audio_track_mix_state = {}  # track_idx -> {'volume': 0.0, 'norm': False, 'muted': False}
+        self._video_stream_mutes = {}  # stream_idx -> bool
+        self._audio_env_cache = {}  # (file_path, stream_idx) -> list[int]
+        self._audio_env_pending = set()
+        self._audio_env_workers = []
+        self._meter_prev = {}
+        self._meter_timer = QTimer(self)
+        self._meter_timer.setInterval(50)
+        self._meter_timer.timeout.connect(self._update_live_audio_meters)
+        self._meter_timer.start()
+
+        # Legacy aliases initialized cleanly via first mixer build
+        self.track1_meter = None
+        self.track1_slider = None
+        self.t1_val = None
+        self.track1_norm = None
+        self.track2_meter = None
+        self.track2_slider = None
+        self.t2_val = None
+        self.track2_norm = None
 
         # 5. TRANSITIONS
         self.transitions_dock = QDockWidget("TRANSITIONS", self)
@@ -9197,11 +16873,24 @@ class FastEncodeProApp(QMainWindow):
         timeline_layout.addWidget(timeline_header)
         self.timeline = TimelineWidget()
         self.timeline.setStyleSheet("background: #0a0a0e; border: none;")
-        self.timeline.setMinimumHeight(140)
         self.timeline.clip_selected.connect(self.on_timeline_clip_selected)
+        self.timeline.audio_clip_selected.connect(self.on_timeline_audio_clip_selected)
+        self.timeline.track_selected.connect(self.on_timeline_track_selected)
         self.timeline.playhead_moved.connect(self.on_timeline_playhead_moved)
         self.timeline.timeline_clicked.connect(self.activate_timeline_mode)
-        timeline_layout.addWidget(self.timeline, stretch=1)
+        self.timeline.media_dropped.connect(self._on_timeline_media_dropped)
+        self.timeline.layout_preset_requested.connect(self.apply_clip_layout_preset)
+        self.timeline.timeline_changed.connect(self.update_timeline_duration)
+        self.rebuild_audio_mixer()
+        self.timeline_scroll = QScrollArea()
+        self.timeline_scroll.setWidgetResizable(True)
+        self.timeline_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.timeline_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.timeline_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.timeline_scroll.setStyleSheet("QScrollArea { background: #0a0a0e; border: none; }")
+        self.timeline_scroll.setMinimumHeight(200)
+        self.timeline_scroll.setWidget(self.timeline)
+        timeline_layout.addWidget(self.timeline_scroll, stretch=1)
         # --- VISIBLE TIMELINE ACTION BAR (restored: Add/Remove/Clear/EXPORT/STOP) ---
         # Previously hidden for "exact HTML" - that hid the only way to put media on the timeline.
         timeline_controls = QWidget()
@@ -9238,6 +16927,20 @@ class FastEncodeProApp(QMainWindow):
         self.stop_export_btn.setEnabled(False)
         self.stop_export_btn.clicked.connect(self.stop_timeline_export)
         tc_layout.addWidget(self.stop_export_btn)
+        add_v_trk_btn = QPushButton("+ V Track")
+        add_v_trk_btn.setStyleSheet(self.button_style("rgba(125,249,255,0.16)"))
+        add_v_trk_btn.setMinimumHeight(40)
+        add_v_trk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_v_trk_btn.setToolTip("Add another video track layer (unlimited)")
+        add_v_trk_btn.clicked.connect(lambda: self.timeline.add_video_track())
+        tc_layout.addWidget(add_v_trk_btn)
+        add_a_trk_btn = QPushButton("+ A Track")
+        add_a_trk_btn.setStyleSheet(self.button_style("rgba(0,255,136,0.16)"))
+        add_a_trk_btn.setMinimumHeight(40)
+        add_a_trk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_a_trk_btn.setToolTip("Add another audio track layer (unlimited)")
+        add_a_trk_btn.clicked.connect(lambda: self.timeline.add_audio_track())
+        tc_layout.addWidget(add_a_trk_btn)
         tc_layout.addStretch()
         timeline_layout.addWidget(timeline_controls)
         # --- QUICK ACTIONS (screenshot row, exact) ---
@@ -9274,12 +16977,18 @@ class FastEncodeProApp(QMainWindow):
         more_label.setStyleSheet("font-weight: 700; color: rgba(255,255,255,0.4); font-size: 10px;")
         more_layout.addWidget(more_label)
         for text, color, tip, func in [
+            ("💀 Deaths", "rgba(255,255,255,0.08)", "Find death / retry / loading-screen moments - review before cutting", self.open_retry_scanner),
+            ("🎨 FX Studio", "rgba(255,255,255,0.08)", "Layered video filters - whole video or time ranges", self.open_fx_studio),
+            ("🎬 Intro", "rgba(255,255,255,0.08)", "Generate a custom intro / title card and add it at 00:00", self.open_intro_builder),
             ("✨ Balance", "rgba(255,255,255,0.08)", "Auto color balance", self.apply_auto_balance),
             ("🎯 Sync", "rgba(255,255,255,0.08)", "Auto-sync audio tracks", self.auto_sync_audio_tracks),
             ("✂ Split", "rgba(255,255,255,0.08)", "Split selected clip at playhead", self.split_selected_at_playhead),
             ("🔤 Text", "rgba(255,255,255,0.08)", "Add text / lower third", self.add_text_overlay),
             ("🎙 VO", "rgba(255,255,255,0.08)", "Record voiceover at playhead", self.record_voiceover),
             ("✂ Crop", "rgba(255,255,255,0.08)", "Draw a crop rectangle on the player (selected clip)", self.toggle_crop_mode),
+            ("📐 Side-by-Side", "#7df9ff", "Arrange clips side-by-side or move/resize on player", self.open_side_by_side_menu),
+            ("✦ Sparkle", "rgba(255,255,255,0.08)",
+             "Drag the sparkle glow on the player", self.toggle_sparkle_move),
             ("⟲ 90°", "rgba(255,255,255,0.08)", "Rotate selected clip 90° counter-clockwise", lambda: self.rotate_selected_clip(-90)),
             ("⟳ 90°", "rgba(255,255,255,0.08)", "Rotate selected clip 90° clockwise", lambda: self.rotate_selected_clip(90)),
             ("⌖ Reset", "rgba(255,255,255,0.08)", "Clear crop + rotation on selected clip", self.reset_clip_geometry),
@@ -9383,6 +17092,21 @@ class FastEncodeProApp(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.batch_dock)
         self.batch_dock.setVisible(False)
 
+        # Replace clunky default Qt dock headers with sleek custom headers (100% drag/dock/float preserved)
+        for _dock, _title, _compact in [
+            (self.icon_bar_dock,      "NAV",           True),
+            (self.media_library_dock, "Media Pool",    False),
+            (self.inspector_dock,     "Inspector",     False),
+            (self.audio_mixer_dock,   "Audio Mixer",   False),
+            (self.transitions_dock,   "Transitions",   False),
+            (self.timeline_dock,      "Timeline",      False),
+            (self.batch_dock,         "Batch Export",  False),
+        ]:
+            try:
+                _dock.setTitleBarWidget(_fep_make_dock_header(_title, _dock, compact=_compact))
+            except Exception:
+                pass
+
         # Initial sizes
         self.splitDockWidget(self.icon_bar_dock, self.media_library_dock, Qt.Orientation.Horizontal)
         self.resizeDocks([self.icon_bar_dock], [64], Qt.Orientation.Horizontal)
@@ -9401,6 +17125,10 @@ class FastEncodeProApp(QMainWindow):
             QMenu::item:selected { background: rgba(125,249,255,0.12); color: #7df9ff; }
         """)
         view_menu = menubar.addMenu("View")
+        _logs_act = QAction("View FFmpeg / Crash Logs...", self)
+        _logs_act.triggered.connect(lambda: _FepLogViewerDialog(self).exec())
+        view_menu.addAction(_logs_act)
+        view_menu.addSeparator()
         self.dock_actions = {}
         for dock, name in [
             (self.icon_bar_dock, "Icon Bar"),
@@ -9844,6 +17572,12 @@ class FastEncodeProApp(QMainWindow):
 
     def closeEvent(self, event):
         try:
+            if getattr(self, '_live_autosave_timer', None) is not None and self._live_autosave_timer.isActive():
+                self._live_autosave_timer.stop()
+                self._perform_live_autosave()
+        except Exception:
+            pass
+        try:
             self.app_settings.setValue("dock_state_v4", self.saveState(version=4))
             # FIX SCALING: Only save geometry if not maximized, and save maximized state
             is_maximized = self.isMaximized()
@@ -9866,6 +17600,17 @@ class FastEncodeProApp(QMainWindow):
             if hasattr(self, 'timeline_export_thread') and self.timeline_export_thread and self.timeline_export_thread.isRunning():
                 self.timeline_export_thread.stop()
                 self.timeline_export_thread.wait(2000)
+        except Exception:
+            pass
+        # R81: never destroy a live intro render thread with the window
+        try:
+            if getattr(self, '_intro_progress', None) is not None:
+                self._intro_progress.close()
+        except Exception:
+            pass
+        try:
+            if getattr(self, '_intro_thread', None) is not None and self._intro_thread.isRunning():
+                self._intro_thread.wait(4000)
         except Exception:
             pass
         super().closeEvent(event)
@@ -9915,8 +17660,24 @@ class FastEncodeProApp(QMainWindow):
             QMessageBox.warning(self, "Clear Failed", f"Error clearing proxies: {e}")
 
     def update_live_vram_display(self):
+        if getattr(self, '_fs_active', False) or getattr(self, '_vram_poll_inflight', False):
+            return
+        self._vram_poll_inflight = True
+        def _worker():
+            live = None
+            try:
+                live = get_live_gpu_vram()
+            except Exception:
+                live = None
+            try:
+                QTimer.singleShot(0, lambda res=live: self._apply_live_vram_display(res))
+            except Exception:
+                self._vram_poll_inflight = False
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_live_vram_display(self, live):
+        self._vram_poll_inflight = False
         try:
-            live = get_live_gpu_vram()
             gpu_name = self.hw_caps.get('gpu_name', 'GPU')
             total_gb = self.hw_caps.get('gpu_vram_total_gb', 0)
             if live:
@@ -10443,6 +18204,29 @@ class FastEncodeProApp(QMainWindow):
         except Exception:
             pass
         try:
+            if hasattr(self, 'dwell_rail_btn') and self.dwell_rail_btn is not None:
+                _ic = _fep_svg_icon("dwell", "#06070c" if on else "#cbd5e1", 17)
+                if not _ic.isNull():
+                    self.dwell_rail_btn.setIcon(_ic)
+                    self.dwell_rail_btn.setIconSize(QSize(17, 17))
+                if on:
+                    self.dwell_rail_btn.setStyleSheet(
+                        "QPushButton { background: #00ff88; color: #06070c; border: 1px solid #00ff88;"
+                        " border-radius: 18px; font-weight: bold; font-size: 11px; }"
+                    )
+                    _fep_apply_glow(self.dwell_rail_btn, "#00ff88", blur=16, alpha=110)
+                    self.dwell_rail_btn.setToolTip("Dwell Clicking: ON (Click to turn OFF)")
+                else:
+                    self.dwell_rail_btn.setGraphicsEffect(None)
+                    self.dwell_rail_btn.setStyleSheet(
+                        "QPushButton { background: rgba(255,255,255,0.06); color: #cbd5e1;"
+                        " border: 1px solid rgba(255,255,255,0.14); border-radius: 18px; }"
+                        "QPushButton:hover { background: rgba(34,211,238,0.16); border-color: rgba(34,211,238,0.45); }"
+                    )
+                    self.dwell_rail_btn.setToolTip("Dwell Clicking: OFF (Click to turn ON)")
+        except Exception:
+            pass
+        try:
             if hasattr(self, 'dwell_state_label') and self.dwell_state_label is not None:
                 self.dwell_state_label.setText("Status: ON" if on else "Status: OFF")
                 self.dwell_state_label.setStyleSheet(
@@ -10677,53 +18461,357 @@ class FastEncodeProApp(QMainWindow):
                 else:
                     self.proxy_status_label.setText("Proxies: Auto-proxy disabled - manual proxies only")
 
+    def open_music_library(self):
+        """Open the curated CC0 library plus the local music browser."""
+        try:
+            last = self.app_settings.value("music_library_folder", "", type=str)
+        except Exception:
+            last = ""
+        dlg = MusicLibraryDialog(self, self, folder=last)
+        dlg.exec()
+
+    def add_music_to_timeline(self, paths, trim_to_video=False):
+        """Place songs end-to-end on the audio lane, starting at the playhead.
+
+        Returns the number actually added. Files whose duration cannot be
+        read are skipped instead of creating a zero-length clip.
+        """
+        paths = [str(p) for p in (paths or []) if p]
+        if not paths:
+            return 0
+        try:
+            start = max(0.0, float(self.timeline.playhead_position or 0.0))
+        except Exception:
+            start = 0.0
+        # A music bed belongs under the video, not in an unreachable region
+        # past its last frame. Refuse a playhead past the video. When the
+        # optional trim is enabled, fit the final song to the remaining video
+        # time (the full file is still kept in the media pool).
+        try:
+            video_end = max(
+                (float(c.get_end_time())
+                 for c in (getattr(self.timeline, 'clips', []) or [])),
+                default=0.0)
+        except Exception:
+            video_end = 0.0
+        if video_end > 0.0 and start >= video_end - 0.01:
+            try:
+                self.status_label.setText(
+                    "Playhead is at the end of the video; move it earlier to add music.")
+            except Exception:
+                pass
+            return 0
+        added = 0
+        skipped = []
+        trimmed = 0
+        for path in paths:
+            try:
+                if not Path(path).is_file():
+                    skipped.append(Path(path).name)
+                    continue
+            except OSError:
+                skipped.append(Path(path).name)
+                continue
+            duration = probe_audio_duration(path)
+            if duration <= 0:
+                skipped.append(Path(path).name)
+                continue
+            if video_end > 0.0 and trim_to_video:
+                remaining = max(0.0, video_end - start)
+                if remaining <= 0.01:
+                    break
+                if duration > remaining:
+                    duration = remaining
+                    trimmed += 1
+            _t_state = getattr(self, '_audio_track_mix_state', {}).get(0, {})
+            clip = AudioClip(
+                path, start, duration, kind="MUSIC", track=0,
+                volume=float(_t_state.get('volume', 0.0)),
+                normalization=bool(_t_state.get('norm', False)),
+                muted=bool(_t_state.get('muted', False)),
+            )
+            self.timeline.audio_clips.append(clip)
+            start += duration
+            added += 1
+        if added:
+            if getattr(self.timeline, 'clips', None):
+                self.is_timeline_mode = True
+                self._play_uses_timeline_edl = True
+            self.timeline._sync_track_counts()
+            self.timeline.update()
+            self.update_timeline_duration()
+            self.rebuild_audio_mixer()
+            self.select_mixer_track('audio', 0)
+            where = self.format_timecode(int(float(self.timeline.audio_clips[-added].start_time) * 1000))
+            msg = f"Added {added} song{'s' if added != 1 else ''} to the music track at {where}."
+            if skipped:
+                msg += f" Skipped {len(skipped)} unreadable file{'s' if len(skipped) != 1 else ''}."
+            if trimmed:
+                msg += f" Trimmed {trimmed} song{'s' if trimmed != 1 else ''} to the video length."
+            try:
+                self.status_label.setText(msg)
+            except Exception:
+                pass
+            return added
+        msg = "No songs were added"
+        if skipped:
+            msg += ": could not read " + ", ".join(skipped[:3])
+            if len(skipped) > 3:
+                msg += "…"
+        try:
+            self.status_label.setText(msg)
+        except Exception:
+            pass
+        return 0
+
     def remove_from_library(self):
-        row = self.media_list.currentRow()
-        if row >= 0:
-            self.media_list.takeItem(row)
-            del self.media_library[row]
-            if self.current_media and row == self.media_library.index(self.current_media) if self.current_media in self.media_library else False:
-                self.current_media = None
-                if self.video_widget:
-                    self.video_widget.stop()
+        """Remove the selected media from the pool (R80).
+
+        Removing media that was still on the timeline used to leave the app
+        holding a stale current_media plus timeline clips whose pool entry no
+        longer existed - the window froze and the app died. Removal is now
+        atomic and self-consistent:
+          * every timeline clip using the file is removed WITH it;
+          * the row and the library entry are dropped together, with the
+            list's signals blocked so no handler can observe a half-removed
+            row (or index the library with a row that no longer exists);
+          * the preview is stopped/cleared only when it is showing that file;
+          * queued proxy work for the file is dropped;
+          * never touches anything when the selection is out of range.
+        """
+        try:
+            row = int(self.media_list.currentRow())
+        except Exception:
+            row = -1
+        if row < 0 or row >= len(self.media_library):
+            return
+        media = self.media_library[row]
+        file_path = getattr(media, 'file_path', '') or ''
+        was_current = self.current_media is media
+        # Snapshot for rollback if the atomic steps below cannot complete.
+        try:
+            before_clips = list(getattr(self.timeline, 'clips', []) or [])
+        except Exception:
+            before_clips = []
+        try:
+            _row_item = self.media_list.item(row)
+        except Exception:
+            _row_item = None
+        if _row_item is None:
+            _fep_log('[fep-media] removal skipped: row %d has no item' % row)
+            return
+
+        # --- 1. Which timeline clips does this removal take with it? -----
+        try:
+            doomed = [c for c in list(getattr(self.timeline, 'clips', []) or [])
+                      if getattr(c, 'file_path', '') == file_path]
+        except Exception:
+            doomed = []
+
+        # --- 2. Confirm: removing pool media is destructive --------------
+        try:
+            _msg = ('Remove "%s" from the media pool?\n\n'
+                    'The file itself is not deleted.' % (getattr(media, 'name', 'this media'),))
+            if doomed:
+                _n = len(doomed)
+                _msg += ('\n\n%s using it will be removed from the timeline too.'
+                         % ('1 timeline clip' if _n == 1 else '%d timeline clips' % _n))
+            _reply = QMessageBox.question(
+                self, "Remove Media", _msg,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if _reply != QMessageBox.StandardButton.Yes:
+                return
+        except Exception as _e:
+            # Never remove irreversibly without a confirmed answer.
+            _fep_log('[fep-media] removal confirm failed:', repr(_e))
+            return
+
+        # --- 3. Remove the timeline clips -------------------------------
+        try:
+            removed_clips = self.timeline.remove_clips_for_file(file_path)
+        except Exception:
+            removed_clips = 0
+        # Removal is meant to be atomic: if any clip still points at this
+        # file, dropping the pool entry would recreate the stale-clip state
+        # this fix exists for. Abort instead.
+        try:
+            leftover = [c for c in list(getattr(self.timeline, 'clips', []) or [])
+                        if getattr(c, 'file_path', '') == file_path]
+        except Exception:
+            leftover = []
+        if leftover:
+            # Roll a partial prune back so an aborted removal changes nothing.
+            try:
+                self.timeline.clips[:] = before_clips
+                self.timeline.selected_clip = None
+                self.timeline_duration = (sum(c.get_trimmed_duration()
+                                              for c in self.timeline.clips)
+                                          if self.timeline.clips else 0)
+                self.timeline.update()
+            except Exception:
+                pass
+            try:
+                QMessageBox.warning(
+                    self, "Remove Media",
+                    "Could not remove %d timeline clip(s) using this file, so "
+                    "the media was left in the pool. Remove those clips first."
+                    % len(leftover))
+            except Exception:
+                pass
+            try:
+                _fep_log('[fep-media] removal aborted: %d clip(s) still use %s'
+                         % (len(leftover), file_path))
+            except Exception:
+                pass
+            return
+
+        # --- 4. Drop the row + the library entry together ----------------
+        try:
+            self.media_list.blockSignals(True)
+        except Exception:
+            pass
+        _taken = None
+        try:
+            _taken = self.media_list.takeItem(row)
+        except Exception as _e:
+            _fep_log('[fep-media] takeItem failed:', repr(_e))
+        finally:
+            try:
+                self.media_list.blockSignals(False)
+            except Exception:
+                pass
+        if _taken is None:
+            # The row did not come out; put the clips back and keep the media
+            # so the list and the library can never disagree.
+            try:
+                self.timeline.clips[:] = before_clips
+                self.timeline.selected_clip = None
+                self.timeline_duration = (sum(c.get_trimmed_duration()
+                                              for c in self.timeline.clips)
+                                          if self.timeline.clips else 0)
+                self.timeline.update()
+            except Exception:
+                pass
+            try:
+                QMessageBox.warning(self, "Remove Media",
+                                    "Could not update the media list, so the "
+                                    "media was left in the pool.")
+            except Exception:
+                pass
+            return
+        try:
+            if row < len(self.media_library) and self.media_library[row] is media:
+                del self.media_library[row]
+            else:
+                self.media_library = [m for m in self.media_library if m is not media]
+        except Exception:
+            pass
+
+        # --- 5. Drop queued proxy work for the file ---------------------
+        try:
+            self.proxy_manager.cancel(file_path)
+        except Exception:
+            pass
+
+        # --- 6. Preview state -------------------------------------------
+        try:
+            cur_file = getattr(self.video_widget, 'current_file', None)
+        except Exception:
+            cur_file = None
+        if was_current:
+            self.current_media = None
+        showing = bool(file_path) and (was_current or cur_file == file_path)
+        # A timeline preview (EDL) that contained the removed clips is now
+        # stale even though mpv's current_file is a temp .edl path.
+        timeline_active = bool(getattr(self, 'is_timeline_mode', False)
+                               and getattr(self, '_play_uses_timeline_edl', False))
+        if removed_clips and timeline_active:
+            showing = True
+        if showing:
+            if timeline_active and removed_clips:
+                # The timeline preview was playing the edited EDL: stop it
+                # (async) and leave the rebuild to the next Play.
+                self._invalidate_timeline_preview()
+            else:
+                self._stop_preview_async()
+                try:
+                    self.is_timeline_mode = False
+                    self._play_uses_timeline_edl = False
+                except Exception:
+                    pass
+
+        # --- 7. Refresh the timeline UI (no EDL rebuild, see step 6) ------
+        try:
+            self.update_timeline_duration()
+        except Exception:
+            pass
+        try:
+            self.timeline.update()
+        except Exception:
+            pass
+        try:
+            self._update_preview_empty_state()
+        except Exception:
+            pass
+        try:
+            if removed_clips:
+                self.status_label.setText(
+                    "Removed %s and %s using it."
+                    % (getattr(media, 'name', 'media'),
+                       '1 timeline clip' if removed_clips == 1
+                       else '%d timeline clips' % removed_clips))
+        except Exception:
+            pass
+        try:
+            _fep_log('[fep-media] removed from pool: %s (timeline clips removed: %d)'
+                     % (file_path, removed_clips))
+        except Exception:
+            pass
 
     def _on_position_changed(self, position_ms):
         """Handle video position updates"""
         ratio = 0.0
+        dur = 0
         if self.video_widget:
-            dur = self.video_widget.duration()
+            dur = int(getattr(self.video_widget, '_duration_ms', 0) or 0)
+            if dur <= 0:
+                dur = self.video_widget.duration()
             if dur <= 0 and self.is_timeline_mode and self._play_uses_timeline_edl:
                 dur = int(self.timeline.get_timeline_duration() * 1000)
             if dur > 0:
-                slider_value = int((position_ms / dur) * 1000)
-                try:
-                    self.preview_slider.setValue(slider_value)
-                except Exception:
-                    pass
+                if self.preview_slider.isVisible():
+                    slider_value = int((position_ms / dur) * 1000)
+                    try:
+                        self.preview_slider.setValue(slider_value)
+                    except Exception:
+                        pass
                 ratio = max(0.0, min(1.0, position_ms / max(1, dur)))
 
-        dur_display = 0
-        if self.video_widget:
-            dur_display = self.video_widget.duration()
-            if dur_display <= 0 and self.is_timeline_mode and self._play_uses_timeline_edl:
-                dur_display = int(self.timeline.get_timeline_duration() * 1000)
-        current_tc = self.format_timecode(position_ms)
-        total_tc = self.format_timecode(dur_display)
-        # EXACT HTML header shows single timecode; keep full for backend tooltip
+        if not (getattr(self, '_fs_active', False) and getattr(self, '_fs_idle_hidden', False)):
+            current_tc = self.format_timecode(position_ms)
+            # EXACT HTML header shows single timecode; keep full for backend tooltip
+            try:
+                self.timecode_label.setText(f"{current_tc}:{int((position_ms % 1000) / 1000 * 60):02d}")
+            except Exception:
+                self.timecode_label.setText(current_tc)
+        if not getattr(self, '_fs_active', False):
+            try:
+                if hasattr(self, 'preview_wave'):
+                    self.preview_wave.set_progress(ratio)
+                if hasattr(self, 'scrub_wave') and not getattr(self.scrub_wave, '_drag', False):
+                    self.scrub_wave.set_progress(ratio)
+            except Exception:
+                pass
+
         try:
-            self.timecode_label.setText(f"{current_tc}:{int((position_ms % 1000) / 1000 * 60):02d}")
-        except Exception:
-            self.timecode_label.setText(current_tc)
-        try:
-            if hasattr(self, 'preview_wave'):
-                self.preview_wave.set_progress(ratio)
-            if hasattr(self, 'scrub_wave') and not getattr(self.scrub_wave, '_drag', False):
-                self.scrub_wave.set_progress(ratio)
+            if getattr(self, 'is_timeline_mode', False) and getattr(self, '_play_uses_timeline_edl', False):
+                self._sync_audio_bed(pos_ms=int(position_ms or 0))
         except Exception:
             pass
 
         # Update Timeline Playhead automatically
-        if not self.timeline.dragging_playhead:
+        if not getattr(self, '_fs_active', False) and not self.timeline.dragging_playhead:
             if self.is_timeline_mode and self._play_uses_timeline_edl:
                 self.timeline.set_playhead_position(position_ms / 1000.0, auto_scroll=True, emit_signal=False)
             elif self.is_timeline_mode and self.current_media is None and getattr(self.timeline, 'selected_clip', None):
@@ -10753,6 +18841,12 @@ class FastEncodeProApp(QMainWindow):
         except Exception:
             pass
 
+        # R81: ranged FX come and go as the playhead crosses boundaries.
+        try:
+            self._maybe_refresh_fx_preview()
+        except Exception:
+            pass
+
     def _on_duration_changed(self, duration_ms):
         if duration_ms <= 0:
             if self.is_timeline_mode and self._play_uses_timeline_edl:
@@ -10778,6 +18872,13 @@ class FastEncodeProApp(QMainWindow):
     def on_media_selected(self, item):
         self.is_timeline_mode = False
         self._play_uses_timeline_edl = False
+        self._fx_preview_size_cache = {}
+        self._fx_preview_sig = None
+        try:
+            if self.video_widget is not None:
+                self.video_widget.set_fx_gl_state([])
+        except Exception:
+            pass
         row = self.media_list.row(item)
         if 0 <= row < len(self.media_library):
             self.current_media = self.media_library[row]
@@ -10800,6 +18901,7 @@ class FastEncodeProApp(QMainWindow):
                     filter_str = f"{';'.join(filter_parts)};{input_tags}amix=inputs={n_streams}:duration=first:dropout_transition=0[ao]"
                     self.video_widget.set_audio_complex_filter(filter_str)
 
+            self.rebuild_audio_mixer()
             self.update_trim_info()
             try:
                 if hasattr(self, 'scrub_wave'):
@@ -10807,23 +18909,84 @@ class FastEncodeProApp(QMainWindow):
             except Exception:
                 pass
 
-    def activate_timeline_mode(self):
+    def activate_timeline_mode(self, force_reload=False):
+        # A project load replaces the clip/source set. Old preview-size
+        # guesses (often 1280x720 from before the EDL was decoded) must not
+        # be reused or portrait FX blend a landscape star layer.
+        self._fx_preview_size_cache = {}
+        self._fx_preview_sig = None
+        self._fx_gpu_mask_cache = {}
         was_active = self.is_timeline_mode and self._play_uses_timeline_edl
         was_playing = self.video_widget and not self.video_widget.is_paused()
-        # FIX: Also reload if mpv has no file loaded (happens after project load or if EDL failed)
-        needs_reload = not was_active or not getattr(self.video_widget, 'current_file', None)
-        
+        # A project load must replace the previous project's .edl even when
+        # mpv still reports that old file as current.
+        needs_reload = bool(
+            force_reload or not was_active
+            or not getattr(self.video_widget, 'current_file', None))
+        if needs_reload:
+            try:
+                if self.video_widget is not None:
+                    self.video_widget.set_fx_gl_state([])
+                    # Drop the previous project's FX/filter chain before
+                    # loading the new EDL; a stale portrait/landscape lavfi
+                    # graph is what made a reload show corrupted scanlines.
+                    self.video_widget.set_video_filter("")
+            except Exception:
+                pass
+
         self.is_timeline_mode = True
         self._play_uses_timeline_edl = True
         self.trim_info.setText("Timeline Mode Active - Click Play to Preview Sequence")
-        
+
         if needs_reload:
             self.load_timeline_sequence(play=was_playing)
 
-    def load_timeline_sequence(self, play=False):
-        if not self.timeline.clips:
-            if self.video_widget:
+    def _stop_preview_async(self):
+        """Stop the preview without blocking the GUI thread (R80).
+
+        stop() waits for libmpv to answer; if libmpv is dispatching a Python
+        callback at that moment the GUI thread deadlocks (frozen window, then
+        a crash). Every UI handler that tears the preview down uses this.
+        """
+        try:
+            self._stop_audio_bed()
+        except Exception:
+            pass
+        try:
+            _stop_async = getattr(self.video_widget, 'stop_async', None)
+            if callable(_stop_async):
+                _stop_async()
+            elif self.video_widget is not None:
                 self.video_widget.stop()
+        except Exception:
+            pass
+
+    def _invalidate_timeline_preview(self):
+        """Make the loaded timeline EDL stale so the next Play rebuilds it.
+
+        Deliberately does NOT call load_timeline_sequence(): that writes a new
+        EDL and issues a blocking libmpv loadfile (+ audio_add). Doing that
+        from a click handler is what froze the app when media was removed.
+        """
+        self._stop_preview_async()
+        try:
+            has_clips = bool(getattr(self.timeline, 'clips', None))
+            self.is_timeline_mode = has_clips
+            self._play_uses_timeline_edl = has_clips
+        except Exception:
+            pass
+        try:
+            self.update_timeline_duration()
+        except Exception:
+            pass
+
+    def load_timeline_sequence(self, play=False):
+        # A new/failed load must not leave the previous project's external
+        # track count or paths behind for apply_timeline_audio_mix().
+        self._edl_vo_added = 0
+        self._edl_vo_files = []
+        if not self.timeline.clips:
+            self._stop_preview_async()
             return
 
         sorted_clips = sorted(self.timeline.clips, key=lambda c: c.start_time)
@@ -10856,27 +19019,23 @@ class FastEncodeProApp(QMainWindow):
             playhead_sec = max(0, min(self.timeline.playhead_position, max(0, timeline_dur - 0.1)))
             seek_ms = int(playhead_sec * 1000)
 
-            # Load voiceover audio files into MPV alongside the video EDL
-            vo_clips = getattr(self.timeline, 'audio_clips', [])
-            if self.video_widget.mpv and vo_clips:
-                # Clear any old external audio files
+            self._pending_edl_vo_files = []
+            if self.video_widget.mpv:
                 try:
                     self.video_widget.mpv['audio-files'] = ''
                 except Exception:
                     pass
+                try:
+                    self.video_widget.mpv['aid'] = 'auto'
+                except Exception:
+                    pass
+                try:
+                    self.video_widget.mpv.af = ''
+                except Exception:
+                    pass
 
-            if self.video_widget.load_file(edl_path, seek_ms=seek_ms):
-                # Add voiceover files as external audio tracks
-                vo_added = 0
-                for vo in vo_clips:
-                    if os.path.exists(vo.file_path):
-                        try:
-                            self.video_widget.mpv.audio_add(vo.file_path)
-                            vo_added += 1
-                        except Exception:
-                            pass
-                self._edl_vo_added = vo_added
-
+            self._sync_audio_bed_sources()
+            if self.video_widget.load_file(edl_path, seek_ms=seek_ms, lavfi_complex=None):
                 # Set timeline-derived duration immediately as fallback
                 # so scrubber/timecode work before MPV's async observer fires
                 timeline_dur_ms = int(self.timeline.get_timeline_duration() * 1000)
@@ -10891,10 +19050,11 @@ class FastEncodeProApp(QMainWindow):
                 if play:
                     self.video_widget.play()
                     self._set_play_ui(False)
+                    self._sync_audio_bed(pos_ms=seek_ms, playing=True)
                 else:
                     self.video_widget.pause()
                     self._set_play_ui(True)
-                self.update_live_preview_filters()
+                    self._sync_audio_bed(pos_ms=seek_ms, playing=False)
         except Exception as e:
             self.status_label.setText(f"Timeline preview error: {e}")
             try:
@@ -10904,8 +19064,10 @@ class FastEncodeProApp(QMainWindow):
                 pass
 
     def on_timeline_clip_selected(self, clip):
+        self.current_media = None
         self.is_timeline_mode = True
-        self._play_uses_timeline_edl = False
+        self._fx_preview_size_cache = {}
+        self._fx_preview_sig = None
         try:
             self._cancel_crop_mode()
         except Exception:
@@ -10914,75 +19076,460 @@ class FastEncodeProApp(QMainWindow):
         while len(clip.normalization) < len(clip.volumes):
             clip.normalization.append(False)
 
-        if clip.volumes:
-            if len(clip.volumes) > 0:
-                self.track1_slider.setValue(int(clip.volumes[0]))
-                self.track1_norm.setChecked(clip.normalization[0])
-            if len(clip.volumes) > 1:
-                self.track2_slider.setValue(int(clip.volumes[1]))
-                self.track2_norm.setChecked(clip.normalization[1])
+        self.rebuild_audio_mixer()
+        self.select_mixer_track('video', 0)
 
         if hasattr(clip, 'sync_offset') and clip.sync_offset != 0:
             self.sync_status_label.setText(f"Sync: {clip.sync_offset:+d}ms")
         else:
             self.sync_status_label.setText("")
 
-        seek_ms = int(clip.in_point * 1000)
-        if self.video_widget.load_file(self.proxy_manager.get_proxy(clip.file_path), seek_ms=seek_ms):
-            self.video_widget.pause()
-            self.apply_audio_mix_preview(clip.file_path, clip.volumes, clip.normalization,
-                                        getattr(clip, 'sync_offset', 0))
-            self.update_live_preview_filters()
+        has_audio_tracks = bool(getattr(self.timeline, 'audio_clips', None))
+        has_multi_clips = len(getattr(self.timeline, 'clips', []) or []) > 1
+        if has_audio_tracks or has_multi_clips or getattr(self, '_play_uses_timeline_edl', False):
+            # Stay in Timeline EDL mode so music/audio tracks and multi-track layers keep playing!
+            self._play_uses_timeline_edl = True
+            cur = getattr(self.video_widget, 'current_file', None) or ''
+            seek_tl_ms = int(max(0.0, float(clip.start_time)) * 1000)
+            if not cur or not str(cur).lower().endswith('.edl'):
+                self.timeline.playhead_position = float(clip.start_time)
+                self.load_timeline_sequence(play=False)
+            else:
+                self.video_widget.pause()
+                self.video_widget.seek(seek_tl_ms, exact=False,
+                                       domain_ms=int(self.timeline.get_timeline_duration() * 1000))
+                self.timeline.set_playhead_position(float(clip.start_time), auto_scroll=False)
+                self.apply_timeline_audio_mix()
+                self.update_live_preview_filters()
+            try:
+                if hasattr(self, 'scrub_wave'):
+                    self.scrub_wave.set_media_duration(int(self.timeline.get_timeline_duration() * 1000))
+            except Exception:
+                pass
+        else:
+            self._play_uses_timeline_edl = False
+            try:
+                self._stop_audio_bed()
+            except Exception:
+                pass
+            try:
+                if self.video_widget is not None:
+                    self.video_widget.set_fx_gl_state([])
+            except Exception:
+                pass
+            seek_ms = int(clip.in_point * 1000)
+            if self.video_widget.load_file(self.proxy_manager.get_proxy(clip.file_path), seek_ms=seek_ms):
+                self.video_widget.pause()
+                self.apply_audio_mix_preview(clip.file_path, clip.volumes, clip.normalization,
+                                            getattr(clip, 'sync_offset', 0))
+                self.update_live_preview_filters()
+            try:
+                if hasattr(self, 'scrub_wave'):
+                    self.scrub_wave.set_media_duration(int(clip.full_duration * 1000))
+            except Exception:
+                pass
 
         in_tc = self.format_timecode(int(clip.in_point * 1000))
         out_tc = self.format_timecode(int(clip.out_point * 1000))
-        dur_tc = self.format_timecode(int(clip.get_trimmed_duration() * 1000))
         self.trim_info.setText(f"Selected: {clip.name} | In: {in_tc} | Out: {out_tc}")
+
+    def _video_audio_stream_count(self):
+        clips = list(getattr(self.timeline, 'clips', []) or [])
+        n = 1
+        for c in clips:
+            try:
+                n = max(n, int(getattr(c, 'audio_streams', 1) or 1), len(getattr(c, 'volumes', []) or []))
+            except Exception:
+                pass
+        return n
+
+    def _mixer_groupbox_style(self, kind='v', selected=False):
+        accent = '#00ff88' if kind == 'v' else '#ff8a00'
+        if selected:
+            return (
+                f"QGroupBox {{ background: rgba(255,255,255,0.06); border: 2px solid {accent}; "
+                f"border-radius: 8px; margin-top: 10px; padding: 8px; font-weight: 700; font-size: 10px; color: {accent}; }}"
+                f"QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 4px; }}"
+            )
+        return self.groupbox_style()
+
+    def rebuild_audio_mixer(self):
+        if not hasattr(self, 'mixer_strips_layout'):
+            return
+        self._rebuilding_mixer = True
         try:
-            # Seek domain here is the whole proxy file, so the scrubber spans it.
-            if hasattr(self, 'scrub_wave'):
-                self.scrub_wave.set_media_duration(int(clip.full_duration * 1000))
+            # Clear existing strip widgets
+            while self.mixer_strips_layout.count() > 0:
+                item = self.mixer_strips_layout.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
+            self.mixer_strips = {}
+
+            tl = getattr(self, 'timeline', None)
+            clips = list(getattr(tl, 'clips', []) or [])
+            audio_clips = list(getattr(tl, 'audio_clips', []) or [])
+
+            n_v = self._video_audio_stream_count()
+            max_a_trk = max([int(getattr(a, 'track', 0) or 0) for a in audio_clips], default=-1)
+            n_a = max(getattr(tl, 'num_audio_tracks', 2) if tl else 2, max_a_trk + 1)
+
+            sel_clip = getattr(tl, 'selected_clip', None) if tl else None
+            if sel_clip is None and clips:
+                sel_clip = clips[0]
+
+            # Build Video Audio Stream strips
+            for s in range(n_v):
+                if n_v == 1:
+                    title = "V-AUDIO • MAIN"
+                elif s == 0:
+                    title = "V-AUDIO 1 • DESKTOP"
+                elif s == 1:
+                    title = "V-AUDIO 2 • MIC"
+                else:
+                    title = f"V-AUDIO {s + 1}"
+                vol = 0.0
+                norm = False
+                if sel_clip is not None:
+                    vols = getattr(sel_clip, 'volumes', []) or []
+                    norms = getattr(sel_clip, 'normalization', []) or []
+                    if s < len(vols):
+                        vol = float(vols[s])
+                    if s < len(norms):
+                        norm = bool(norms[s])
+                muted = bool(self._video_stream_mutes.get(s, False))
+                self._add_mixer_strip(('v', s), title, '#00ff88', vol, norm, muted)
+
+            # Build Timeline Audio Track strips (A1 .. An)
+            for t in range(n_a):
+                trk_clips = [a for a in audio_clips if int(getattr(a, 'track', 0) or 0) == t]
+                if trk_clips:
+                    kind_lbl = getattr(trk_clips[0], 'kind', 'AUDIO') or 'AUDIO'
+                    first_name = Path(trk_clips[0].file_path).stem[:16]
+                    title = f"A{t + 1} • {kind_lbl} ({first_name})"
+                    vol = float(getattr(trk_clips[0], 'volume', 0.0) or 0.0)
+                    norm = bool(getattr(trk_clips[0], 'normalization', False))
+                    muted = bool(getattr(trk_clips[0], 'muted', False))
+                    self._audio_track_mix_state[t] = {'volume': vol, 'norm': norm, 'muted': muted}
+                else:
+                    st = self._audio_track_mix_state.get(t, {})
+                    title = f"A{t + 1} • MUSIC / VO" if t == 0 else f"A{t + 1} • AUDIO"
+                    vol = float(st.get('volume', 0.0))
+                    norm = bool(st.get('norm', False))
+                    muted = bool(st.get('muted', False))
+                self._add_mixer_strip(('a', t), title, '#ff8a00', vol, norm, muted)
+
+            self.mixer_strips_layout.addStretch()
+
+            if hasattr(self, 'mixer_track_count_lbl'):
+                self.mixer_track_count_lbl.setText(f"{n_v + n_a} channels")
+
+            # Keep legacy aliases pointing at first two strips
+            s0 = self.mixer_strips.get(('v', 0))
+            s1 = self.mixer_strips.get(('v', 1)) or self.mixer_strips.get(('a', 0))
+            if s0:
+                self.track1_meter = s0['meter']
+                self.track1_slider = s0['slider']
+                self.t1_val = s0['val_label']
+                self.track1_norm = s0['norm_cb']
+            if s1:
+                self.track2_meter = s1['meter']
+                self.track2_slider = s1['slider']
+                self.t2_val = s1['val_label']
+                self.track2_norm = s1['norm_cb']
+
+            # Re-apply highlight if selected key still exists
+            if self._selected_mixer_key in self.mixer_strips:
+                self.select_mixer_track(
+                    'video' if self._selected_mixer_key[0] == 'v' else 'audio',
+                    self._selected_mixer_key[1],
+                    scroll=False, focus=False
+                )
+            self._queue_audio_envelopes()
+        finally:
+            self._rebuilding_mixer = False
+
+    def _add_mixer_strip(self, key, title, color_hex, vol_db, norm_checked, muted):
+        box = QGroupBox(title)
+        box.setStyleSheet(self._mixer_groupbox_style(key[0], selected=(self._selected_mixer_key == key)))
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(8, 12, 8, 8)
+        lay.setSpacing(5)
+
+        meter = QProgressBar()
+        meter.setRange(0, 100)
+        meter.setValue(0)
+        meter.setTextVisible(False)
+        meter.setFixedHeight(8)
+        meter.setStyleSheet(
+            f"QProgressBar {{ background: #0a0a0e; border: 1px solid rgba(255,255,255,0.08); border-radius: 4px; }}"
+            f"QProgressBar::chunk {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {color_hex}, stop:0.85 {color_hex}, stop:1 #ff3b30); border-radius: 3px; }}"
+        )
+        lay.addWidget(meter)
+
+        slider_row = QHBoxLayout()
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(-60, 30)
+        slider.setValue(int(round(vol_db)))
+        slider.setStyleSheet(self.slider_style())
+        slider_row.addWidget(slider)
+
+        val_label = QLabel("MUTE" if muted else f"{int(round(vol_db))} dB")
+        val_label.setStyleSheet("font-family: Consolas, monospace; font-size: 10px; color: rgba(255,255,255,0.65); min-width: 44px;")
+        slider_row.addWidget(val_label)
+
+        mute_btn = QPushButton("M")
+        mute_btn.setCheckable(True)
+        mute_btn.setChecked(bool(muted))
+        mute_btn.setFixedSize(22, 20)
+        mute_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        mute_btn.setToolTip("Mute / Unmute track")
+        mute_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.06); color: rgba(255,255,255,0.7); border: 1px solid rgba(255,255,255,0.12); border-radius: 4px; font-size: 9px; font-weight: 700; }"
+            "QPushButton:checked { background: #ff453a; color: white; border-color: #ff453a; }"
+        )
+        slider_row.addWidget(mute_btn)
+        lay.addLayout(slider_row)
+
+        norm_cb = QCheckBox("Normalize • Loudnorm")
+        norm_cb.setChecked(bool(norm_checked))
+        norm_cb.setStyleSheet("color: #00ff88; font-size: 10px;")
+        lay.addWidget(norm_cb)
+
+        self.mixer_strips_layout.addWidget(box)
+        self.mixer_strips[key] = {
+            'box': box, 'meter': meter, 'slider': slider,
+            'val_label': val_label, 'norm_cb': norm_cb, 'mute_btn': mute_btn,
+        }
+
+        slider.valueChanged.connect(lambda _v, k=key: self._on_mixer_strip_changed(k))
+        norm_cb.stateChanged.connect(lambda _v, k=key: self._on_mixer_strip_changed(k))
+        mute_btn.toggled.connect(lambda _v, k=key: self._on_mixer_strip_changed(k))
+
+    def select_mixer_track(self, kind, trk_idx, scroll=True, focus=True):
+        key = ('v' if kind == 'video' else 'a', int(max(0, trk_idx)))
+        if key[0] == 'v' and key not in self.mixer_strips:
+            key = ('v', 0)
+        self._selected_mixer_key = key
+        for k, st in self.mixer_strips.items():
+            st['box'].setStyleSheet(self._mixer_groupbox_style(k[0], selected=(k == key)))
+        target = self.mixer_strips.get(key)
+        if target is not None:
+            if scroll and hasattr(self, 'mixer_scroll'):
+                try:
+                    self.mixer_scroll.ensureWidgetVisible(target['box'])
+                except Exception:
+                    pass
+            if focus:
+                try:
+                    target['slider'].setFocus()
+                except Exception:
+                    pass
+
+    def on_timeline_audio_clip_selected(self, ac):
+        if ac is None:
+            return
+        trk = int(getattr(ac, 'track', 0) or 0)
+        self.select_mixer_track('audio', trk)
+
+    def on_timeline_track_selected(self, kind, trk_idx):
+        if kind == 'video':
+            self.select_mixer_track('video', 0)
+        elif kind == 'audio':
+            self.select_mixer_track('audio', trk_idx)
+
+    def _on_mixer_strip_changed(self, key):
+        if getattr(self, '_rebuilding_mixer', False):
+            return
+        st = self.mixer_strips.get(key)
+        if not st:
+            return
+        vol_db = float(st['slider'].value())
+        norm = bool(st['norm_cb'].isChecked())
+        muted = bool(st['mute_btn'].isChecked())
+        st['val_label'].setText("MUTE" if muted else f"{int(round(vol_db))} dB")
+
+        if key[0] == 'v':
+            s_idx = key[1]
+            self._video_stream_mutes[s_idx] = muted
+            tl = getattr(self, 'timeline', None)
+            clips = list(getattr(tl, 'clips', []) or [])
+            target_clips = [tl.selected_clip] if (tl and tl.selected_clip) else clips
+            for c in target_clips:
+                if c is None:
+                    continue
+                while len(c.volumes) <= s_idx:
+                    c.volumes.append(0.0)
+                    c.normalization.append(False)
+                c.volumes[s_idx] = vol_db
+                c.normalization[s_idx] = norm
+        else:
+            t_idx = key[1]
+            self._audio_track_mix_state[t_idx] = {'volume': vol_db, 'norm': norm, 'muted': muted}
+            for ac in list(getattr(self.timeline, 'audio_clips', []) or []):
+                if int(getattr(ac, 'track', 0) or 0) == t_idx:
+                    ac.volume = vol_db
+                    ac.normalization = norm
+                    ac.muted = muted
+
+        if hasattr(self, '_schedule_project_change'):
+            self._schedule_project_change()
+        self.update_clip_volume()
+
+    def _queue_audio_envelopes(self):
+        paths = []
+        for c in list(getattr(self.timeline, 'clips', []) or []):
+            fp = getattr(c, 'file_path', '')
+            if fp and os.path.exists(fp):
+                ns = max(1, int(getattr(c, 'audio_streams', 1) or 1))
+                for s in range(ns):
+                    paths.append((fp, s))
+        for ac in list(getattr(self.timeline, 'audio_clips', []) or []):
+            fp = getattr(ac, 'file_path', '')
+            if fp and os.path.exists(fp):
+                paths.append((fp, 0))
+        if getattr(self, 'current_media', None) is not None:
+            fp = getattr(self.current_media, 'file_path', '')
+            if fp and os.path.exists(fp):
+                paths.append((fp, 0))
+        for fp, s in paths:
+            key = (fp, s)
+            if key in self._audio_env_cache or key in self._audio_env_pending:
+                continue
+            self._audio_env_pending.add(key)
+            w = _AudioEnvelopeWorker(fp, s, self)
+            w.envelope_ready.connect(self._on_audio_envelope_ready)
+            w.finished.connect(lambda wk=w: self._cleanup_env_worker(wk))
+            self._audio_env_workers.append(w)
+            w.start()
+
+    def _on_audio_envelope_ready(self, file_path, stream_idx, peaks):
+        self._audio_env_cache[(file_path, int(stream_idx))] = list(peaks or [])
+        self._audio_env_pending.discard((file_path, int(stream_idx)))
+
+    def _cleanup_env_worker(self, wk):
+        try:
+            if wk in self._audio_env_workers:
+                self._audio_env_workers.remove(wk)
+            wk.deleteLater()
         except Exception:
             pass
 
+    def _update_live_audio_meters(self):
+        if not hasattr(self, 'mixer_strips') or not self.mixer_strips:
+            return
+        vw = getattr(self, 'video_widget', None)
+        playing = False
+        pos_sec = 0.0
+        if vw is not None and getattr(vw, 'mpv', None) is not None and getattr(vw, 'current_file', None):
+            try:
+                playing = not vw.is_paused()
+                if playing:
+                    pos_sec = max(0.0, float(vw.position() or 0) / 1000.0)
+            except Exception:
+                playing = False
+
+        tl = getattr(self, 'timeline', None)
+        clips = list(getattr(tl, 'clips', []) or [])
+        audio_clips = list(getattr(tl, 'audio_clips', []) or [])
+        is_edl = bool(getattr(self, '_play_uses_timeline_edl', False) and getattr(self, 'is_timeline_mode', False))
+
+        for key, st in self.mixer_strips.items():
+            target = 0.0
+            if playing:
+                vol_db = float(st['slider'].value())
+                muted = bool(st['mute_btn'].isChecked())
+                if not muted:
+                    gain = 10.0 ** (vol_db / 20.0)
+                    if key[0] == 'v':
+                        s_idx = key[1]
+                        active_clip = None
+                        clip_t = pos_sec
+                        if is_edl:
+                            for c in sorted(clips, key=lambda x: x.start_time):
+                                if c.start_time <= pos_sec < c.get_end_time():
+                                    active_clip = c
+                                    clip_t = c.in_point + (pos_sec - c.start_time)
+                                    break
+                        else:
+                            active_clip = getattr(tl, 'selected_clip', None) or (clips[0] if clips else None)
+                            if active_clip is None and getattr(self, 'current_media', None) is not None:
+                                fp = getattr(self.current_media, 'file_path', '')
+                                peaks = self._audio_env_cache.get((fp, s_idx))
+                                if peaks:
+                                    b = int(pos_sec * 20.0)
+                                    if 0 <= b < len(peaks):
+                                        target = peaks[b] * gain
+                        if active_clip is not None:
+                            peaks = self._audio_env_cache.get((active_clip.file_path, s_idx))
+                            if peaks:
+                                b = int(clip_t * 20.0)
+                                if 0 <= b < len(peaks):
+                                    target = peaks[b] * gain
+                    else:
+                        t_idx = key[1]
+                        for ac in audio_clips:
+                            if int(getattr(ac, 'track', 0) or 0) == t_idx:
+                                if ac.start_time <= pos_sec < ac.get_end_time():
+                                    peaks = self._audio_env_cache.get((ac.file_path, 0))
+                                    if peaks:
+                                        b = int((pos_sec - ac.start_time) * 20.0)
+                                        if 0 <= b < len(peaks):
+                                            target = max(target, peaks[b] * gain)
+
+            target = max(0.0, min(100.0, target))
+            prev = float(self._meter_prev.get(key, 0.0))
+            val = target if target >= prev else prev * 0.72
+            if val < 1.0:
+                val = 0.0
+            self._meter_prev[key] = val
+            try:
+                st['meter'].setValue(int(round(val)))
+            except Exception:
+                pass
+
     def update_clip_volume(self):
-        self.t1_val.setText(f"{self.track1_slider.value()} dB")
-        self.t2_val.setText(f"{self.track2_slider.value()} dB")
+        n_v = self._video_audio_stream_count()
+        v_vols = []
+        v_norms = []
+        v_mutes = []
+        for s in range(n_v):
+            st = self.mixer_strips.get(('v', s))
+            if st:
+                v_vols.append(float(st['slider'].value()))
+                v_norms.append(bool(st['norm_cb'].isChecked()))
+                v_mutes.append(bool(st['mute_btn'].isChecked()))
+            else:
+                v_vols.append(0.0)
+                v_norms.append(False)
+                v_mutes.append(False)
 
         if getattr(self, '_play_uses_timeline_edl', False) \
                 and getattr(self, 'is_timeline_mode', False):
-            # Timeline mode: the sliders ARE the mix. Write through to the
-            # selected clip when there is one, then rebuild the EDL graph
-            # from the live UI values (works even with no clip selected).
             clip = self.timeline.selected_clip
             if clip is not None:
-                while len(clip.volumes) < 2:
+                while len(clip.volumes) < n_v:
                     clip.volumes.append(0.0)
                     clip.normalization.append(False)
-                clip.volumes[0] = float(self.track1_slider.value())
-                clip.normalization[0] = self.track1_norm.isChecked()
-                clip.volumes[1] = float(self.track2_slider.value())
-                clip.normalization[1] = self.track2_norm.isChecked()
+                for s in range(n_v):
+                    clip.volumes[s] = v_vols[s]
+                    clip.normalization[s] = v_norms[s]
             self.apply_timeline_audio_mix(
-                volumes=[float(self.track1_slider.value()),
-                         float(self.track2_slider.value())],
-                normalizations=[self.track1_norm.isChecked(),
-                                self.track2_norm.isChecked()])
+                volumes=v_vols,
+                normalizations=v_norms,
+                edl_mutes=v_mutes)
             return
 
         if self.timeline.selected_clip:
             clip = self.timeline.selected_clip
-            while len(clip.volumes) < 2:
+            while len(clip.volumes) < n_v:
                 clip.volumes.append(0.0)
                 clip.normalization.append(False)
-
-            clip.volumes[0] = float(self.track1_slider.value())
-            clip.normalization[0] = self.track1_norm.isChecked()
-
-            clip.volumes[1] = float(self.track2_slider.value())
-            clip.normalization[1] = self.track2_norm.isChecked()
-
-            self.apply_audio_mix_preview(clip.file_path, clip.volumes, clip.normalization,
+            for s in range(n_v):
+                clip.volumes[s] = v_vols[s]
+                clip.normalization[s] = v_norms[s]
+            eff_vols = [(-90.0 if v_mutes[i] else v_vols[i]) for i in range(len(v_vols))]
+            self.apply_audio_mix_preview(clip.file_path, eff_vols, clip.normalization,
                                         getattr(clip, 'sync_offset', 0))
 
     def apply_audio_mix_preview(self, file_path, volumes, normalization=None, sync_offset_ms=0):
@@ -11030,64 +19577,276 @@ class FastEncodeProApp(QMainWindow):
                 chain = f"loudnorm,{chain}"
             self.video_widget.set_audio_complex_filter(f"[aid1]{chain}[ao]")
 
-    def _on_preview_file_loaded(self):
-        """Rebuild the timeline audio mix once mpv knows every audio track.
+    def _on_playback_state_changed(self, playing):
+        try:
+            self._sync_audio_bed(playing=bool(playing))
+        except Exception:
+            pass
 
-        mpv only plays its *selected* audio track by default, so without a
-        lavfi-complex mix the EDL preview plays just one track. track-list is
-        only populated after file-loaded, hence this runs here and not in
-        load_timeline_sequence itself.
-        """
+    def _on_preview_seeked(self, pos_ms):
+        try:
+            self._sync_audio_bed(pos_ms=int(pos_ms))
+        except Exception:
+            pass
+
+    def _sync_audio_bed_sources(self):
+        """Keep QMediaPlayer instances in sync with timeline.audio_clips."""
+        try:
+            from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+        except Exception:
+            return
+        tl = getattr(self, 'timeline', None)
+        clips = [
+            ac for ac in list(getattr(tl, 'audio_clips', []) or [])
+            if getattr(ac, 'file_path', '') and os.path.exists(ac.file_path)
+        ]
+        old_bed = list(getattr(self, '_audio_bed', []) or [])
+        by_key = {}
+        for entry in old_bed:
+            key = (id(entry['clip']), entry['path'])
+            by_key[key] = entry
+        new_bed = []
+        kept_keys = set()
+        for ac in clips:
+            apath = os.path.abspath(ac.file_path)
+            key = (id(ac), apath)
+            if key in by_key:
+                new_bed.append(by_key[key])
+                kept_keys.add(key)
+            else:
+                try:
+                    player = QMediaPlayer(self)
+                    output = QAudioOutput(self)
+                    player.setAudioOutput(output)
+                    entry_ref = {
+                        'clip': ac,
+                        'path': apath,
+                        'player': player,
+                        'output': output,
+                        'pending_seek_ms': None,
+                    }
+                    def _on_bed_status(status, ent=entry_ref):
+                        try:
+                            if status in (QMediaPlayer.MediaStatus.LoadedMedia,
+                                          QMediaPlayer.MediaStatus.BufferedMedia):
+                                ps = ent.get('pending_seek_ms')
+                                if ps is not None:
+                                    ent['pending_seek_ms'] = None
+                                    if abs(int(ent['player'].position() or 0) - int(ps)) > 80:
+                                        ent['player'].setPosition(int(ps))
+                        except Exception:
+                            pass
+                    player.mediaStatusChanged.connect(_on_bed_status)
+                    player.setSource(QUrl.fromLocalFile(apath))
+                    new_bed.append(entry_ref)
+                except Exception:
+                    pass
+        for key, entry in by_key.items():
+            if key not in kept_keys:
+                try:
+                    entry['player'].stop()
+                    entry['player'].deleteLater()
+                    entry['output'].deleteLater()
+                except Exception:
+                    pass
+        self._audio_bed = new_bed
+        self._update_audio_bed_volumes()
+
+    def _update_audio_bed_volumes(self):
+        for entry in list(getattr(self, '_audio_bed', []) or []):
+            ac = entry['clip']
+            output = entry['output']
+            t_idx = int(getattr(ac, 'track', 0) or 0)
+            st = getattr(self, 'mixer_strips', {}).get(('a', t_idx))
+            if st:
+                vol_db = float(st['slider'].value())
+                muted = bool(st['mute_btn'].isChecked())
+            else:
+                vol_db = float(getattr(ac, 'volume', 0.0) or 0.0)
+                muted = bool(getattr(ac, 'muted', False))
+            try:
+                output.setMuted(muted)
+                if muted or vol_db <= -59.0:
+                    output.setVolume(0.0)
+                else:
+                    output.setVolume(max(0.0, min(1.0, 10.0 ** (vol_db / 20.0))))
+            except Exception:
+                pass
+
+    def _stop_audio_bed(self):
+        for entry in list(getattr(self, '_audio_bed', []) or []):
+            try:
+                entry['player'].pause()
+            except Exception:
+                pass
+
+    def _sync_audio_bed(self, pos_ms=None, playing=None):
+        if not (getattr(self, 'is_timeline_mode', False)
+                and getattr(self, '_play_uses_timeline_edl', False)):
+            self._stop_audio_bed()
+            return
+        vw = getattr(self, 'video_widget', None)
+        if not vw or not getattr(vw, 'current_file', None):
+            self._stop_audio_bed()
+            return
+        tl = getattr(self, 'timeline', None)
+        valid_clips = [
+            ac for ac in list(getattr(tl, 'audio_clips', []) or [])
+            if getattr(ac, 'file_path', '') and os.path.exists(ac.file_path)
+        ]
+        bed = list(getattr(self, '_audio_bed', []) or [])
+        if len(bed) != len(valid_clips) or any(
+            e['clip'] is not c for e, c in zip(bed, valid_clips)
+        ):
+            self._sync_audio_bed_sources()
+            bed = list(getattr(self, '_audio_bed', []) or [])
+        if not bed:
+            return
+        if playing is None:
+            playing = not vw.is_paused()
+        if pos_ms is None:
+            pos_ms = int(vw.position() or 0)
+        try:
+            from PyQt6.QtMultimedia import QMediaPlayer
+            playing_state = QMediaPlayer.PlaybackState.PlayingState
+        except Exception:
+            playing_state = None
+        self._update_audio_bed_volumes()
+        for entry in bed:
+            ac = entry['clip']
+            player = entry['player']
+            start_ms = int(max(0.0, float(getattr(ac, 'start_time', 0.0) or 0.0)) * 1000)
+            raw_dur = getattr(ac, 'duration', 0.0) or 0.0
+            dur_ms = int(max(0.0, float(raw_dur)) * 1000)
+            if dur_ms <= 0:
+                try:
+                    dur_ms = int(player.duration() or 0)
+                except Exception:
+                    dur_ms = 0
+            end_ms = (start_ms + dur_ms) if dur_ms > 0 else (start_ms + 36000000)
+            in_ms = int(max(0.0, float(getattr(ac, 'in_point', 0.0) or 0.0)) * 1000)
+            in_window = (start_ms <= pos_ms < end_ms)
+            target_ms = in_ms + max(0, pos_ms - start_ms)
+            try:
+                is_p = (player.playbackState() == playing_state) if playing_state is not None else False
+                if playing and in_window:
+                    if not is_p:
+                        entry['pending_seek_ms'] = target_ms if target_ms > 0 else None
+                        if abs(int(player.position() or 0) - target_ms) > 80:
+                            player.setPosition(target_ms)
+                        player.play()
+                    else:
+                        if abs(int(player.position() or 0) - target_ms) > 250:
+                            player.setPosition(target_ms)
+                else:
+                    if is_p:
+                        player.pause()
+                    if (not playing) and in_window:
+                        entry['pending_seek_ms'] = target_ms if target_ms > 0 else None
+                        if abs(int(player.position() or 0) - target_ms) > 120:
+                            player.setPosition(target_ms)
+            except Exception as exc:
+                _fep_log(f'[fep-audio] audio_bed sync error: {exc!r}')
+
+    def _on_preview_file_loaded(self):
+        """Apply timeline V-AUDIO mix and sync external audio bed on file-loaded."""
         try:
             _fep_log('[fep-audio] fileLoaded slot: is_timeline_mode=%s edl=%s' % (
                 getattr(self, 'is_timeline_mode', False),
                 getattr(self, '_play_uses_timeline_edl', False)))
             if getattr(self, 'is_timeline_mode', False) \
                     and getattr(self, '_play_uses_timeline_edl', False):
+                self._sync_audio_bed_sources()
                 self.apply_timeline_audio_mix()
+                self._sync_audio_bed(playing=not self.video_widget.is_paused())
+        except Exception:
+            pass
+        try:
+            # mpv knows the real decoded/output frame size only now. Rebuild
+            # the FX graph here for both EDL and single-clip/media modes
+            # instead of leaving a stale or wrong-size FX layer.
+            self._fx_preview_size_cache = {}
+            self._fx_preview_sig = None
+            self.update_live_preview_filters()
         except Exception:
             pass
 
     def _mpv_audio_track_ids(self):
-        """All audio track ids mpv currently knows, in order (EDL tracks first,
-        then external files added via audio_add)."""
+        """All audio track ids mpv currently knows, ordered with EDL/internal tracks
+        first and external audio-files/audio_add tracks second."""
         try:
             mpv = getattr(self.video_widget, 'mpv', None)
             if not mpv:
                 _fep_log('[fep-audio] track-list: no mpv instance')
                 return []
             tracks = mpv.command('get_property', 'track-list') or []
+            edl_ids = [int(t.get('id')) for t in tracks if t.get('type') == 'audio' and not t.get('external')]
+            ext_ids = [int(t.get('id')) for t in tracks if t.get('type') == 'audio' and t.get('external')]
             try:
-                _fep_log('[fep-audio] track-list: %d entries %s' % (
-                    len(tracks),
-                    [(t.get('id'), t.get('type')) for t in tracks][:14]))
+                _fep_log('[fep-audio] track-list: edl=%s ext=%s' % (edl_ids, ext_ids))
             except Exception:
                 pass
-            return [int(t.get('id')) for t in tracks if t.get('type') == 'audio']
+            return edl_ids + ext_ids
         except Exception as e:
             _fep_log('[fep-audio] track-list read FAILED: %r' % (e,))
             return []
 
     @staticmethod
+    def _align_external_clips(audio_clips, added_files):
+        """Match mpv's external track order to timeline clips, preserving
+        duplicate paths (the same song added twice at different starts)."""
+        clips = list(audio_clips or [])
+        if not added_files:
+            return clips
+        buckets = {}
+        for clip in clips:
+            buckets.setdefault(str(getattr(clip, 'file_path', '')),
+                               []).append(clip)
+        ordered = []
+        for path in added_files:
+            bucket = buckets.get(str(path))
+            if bucket:
+                ordered.append(bucket.pop(0))
+        return ordered
+
+    @staticmethod
     def _build_timeline_audio_filter(audio_ids, vo_count, volumes,
                                      normalizations, sync_offset_ms,
-                                     single_clip):
+                                     single_clip, starts_ms=None,
+                                     vo_volumes=None, vo_norms=None,
+                                     vo_mutes=None, edl_mutes=None):
         """Pure filter-graph builder (kept static so it is unit-testable).
 
         audio_ids: mpv audio track ids in order; the trailing vo_count of them
-        are external voiceover files. Mixes EVERY track to [ao] with the mixer
-        volumes / loudnorm flags applied to the timeline's own tracks.
+        are external voiceover/music files. Mixes EVERY track to [ao] with the
+        mixer volumes / loudnorm / mute flags applied to every track.
         """
         ids = list(audio_ids or [])
         if not ids:
             return ""
-        n_edl = max(0, len(ids) - max(0, int(vo_count or 0)))
+        vo_n = max(0, min(int(vo_count or 0), len(ids)))
+        n_edl = max(0, len(ids) - vo_n)
         vols = [float(v) for v in (volumes or [])]
         norms = [bool(n) for n in (normalizations or [])]
+        e_mutes = [bool(m) for m in (edl_mutes or [])]
+        starts = list(starts_ms or [])
+        v_vols = [float(v) for v in (vo_volumes or [])]
+        v_norms = [bool(n) for n in (vo_norms or [])]
+        v_mutes = [bool(m) for m in (vo_mutes or [])]
         while len(vols) < n_edl:
             vols.append(0.0)
         while len(norms) < n_edl:
             norms.append(False)
+        while len(e_mutes) < n_edl:
+            e_mutes.append(False)
+        while len(starts) < vo_n:
+            starts.append(0)
+        while len(v_vols) < vo_n:
+            v_vols.append(0.0)
+        while len(v_norms) < vo_n:
+            v_norms.append(False)
+        while len(v_mutes) < vo_n:
+            v_mutes.append(False)
         try:
             sync_ms = int(sync_offset_ms or 0)
         except Exception:
@@ -11101,11 +19860,21 @@ class FastEncodeProApp(QMainWindow):
                         chain += f"adelay={sync_ms}|{sync_ms},"
                     elif sync_ms < 0 and i == 1:
                         chain += f"adelay={abs(sync_ms)}|{abs(sync_ms)},"
-                chain += f"volume={vols[i]}dB"
-                if norms[i]:
+                eff_vol = -90.0 if e_mutes[i] else vols[i]
+                chain += f"volume={eff_vol}dB"
+                if norms[i] and not e_mutes[i]:
                     chain += ",loudnorm"
             else:
-                chain = "volume=0dB"
+                ext_index = i - n_edl
+                try:
+                    start_ms = max(0, int(starts[ext_index] or 0))
+                except Exception:
+                    start_ms = 0
+                chain = (f"adelay={start_ms}|{start_ms}," if start_ms > 0 else "")
+                eff_vo_vol = -90.0 if v_mutes[ext_index] else v_vols[ext_index]
+                chain += f"volume={eff_vo_vol}dB"
+                if v_norms[ext_index] and not v_mutes[ext_index]:
+                    chain += ",loudnorm"
             chains.append((aid, chain))
         if len(chains) == 1:
             aid, chain = chains[0]
@@ -11117,54 +19886,65 @@ class FastEncodeProApp(QMainWindow):
             tags.append(f"[am{i}]")
         return (";".join(parts) + ";" + "".join(tags) +
                 f"amix=inputs={len(chains)}:duration=longest:"
-                f"dropout_transition=0[ao]")
+                f"dropout_transition=0:normalize=0[ao]")
 
     def apply_timeline_audio_mix(self, volumes=None, normalizations=None,
-                                   _retry=True):
-        """(Re)build the EDL preview audio graph from live mixer state.
-
-        volumes/normalizations override the clip's stored values (used by the
-        mixer sliders so they work even with no clip selected).
-        """
+                                   edl_mutes=None, _retry=8):
+        """Apply mixer levels to V-AUDIO (via mpv) and music/audio tracks (via TimelineAudioBed)."""
         try:
+            self._update_audio_bed_volumes()
             vw = getattr(self, 'video_widget', None)
             if not vw or not getattr(vw, 'mpv', None):
-                _fep_log('[fep-audio] apply_timeline_audio_mix: no video_widget/mpv')
-                return
-            ids = self._mpv_audio_track_ids()
-            if not ids:
-                _fep_log('[fep-audio] apply_timeline_audio_mix: track-list gave 0 audio ids')
-                if _retry:
-                    QTimer.singleShot(
-                        500,
-                        lambda: self.apply_timeline_audio_mix(
-                            volumes=volumes, normalizations=normalizations,
-                            _retry=False))
                 return
             tl = getattr(self, 'timeline', None)
             clips = list(getattr(tl, 'clips', []) or [])
             clip = getattr(tl, 'selected_clip', None)
-            if clip is None and len(clips) == 1:
+            if clip is None and clips:
                 clip = clips[0]
-            vo_count = min(int(getattr(self, '_edl_vo_added', 0) or 0),
-                           len(ids))
             if volumes is None:
                 volumes = getattr(clip, 'volumes', None)
             if normalizations is None:
                 normalizations = getattr(clip, 'normalization', None)
-            filt = self._build_timeline_audio_filter(
-                ids, vo_count, volumes, normalizations,
-                getattr(clip, 'sync_offset', 0), len(clips) == 1)
-            if filt:
-                vw.set_audio_complex_filter(filt)
+            try:
+                tracks = vw.mpv.command('get_property', 'track-list') or []
+            except Exception:
+                tracks = []
+            edl_ids = [int(t.get('id')) for t in tracks
+                       if t.get('type') == 'audio' and not t.get('external')]
+            if not edl_ids:
+                return
+            if edl_mutes is None:
+                edl_mutes = [bool(getattr(self, '_video_stream_mutes', {}).get(i, False))
+                             for i in range(max(1, len(edl_ids)))]
+            if len(edl_ids) == 1:
+                vw.set_audio_complex_filter("")
                 try:
-                    self.append_log(
-                        f"timeline mix: {len(ids)} audio track(s), "
-                        f"filter={filt[:160]}")
+                    vw.mpv['aid'] = 'auto'
                 except Exception:
                     pass
-                _fep_log('[fep-audio] timeline mix: %d audio track(s), filter=%s' % (
-                    len(ids), filt[:200]))
+                v0 = float((volumes or [0.0])[0]) if volumes else 0.0
+                n0 = bool((normalizations or [False])[0]) if normalizations else False
+                m0 = bool(edl_mutes[0]) if edl_mutes else False
+                eff = -90.0 if m0 else v0
+                if abs(eff) < 0.05 and not n0:
+                    af_str = ""
+                else:
+                    af_str = f"volume={eff}dB" + (",loudnorm" if (n0 and not m0) else "")
+                try:
+                    vw.mpv.af = af_str
+                except Exception:
+                    pass
+            else:
+                filt = self._build_timeline_audio_filter(
+                    edl_ids, 0, volumes, normalizations,
+                    getattr(clip, 'sync_offset', 0), len(clips) == 1,
+                    edl_mutes=edl_mutes)
+                if filt:
+                    try:
+                        vw.mpv.af = ""
+                    except Exception:
+                        pass
+                    vw.set_audio_complex_filter(filt)
         except Exception:
             pass
 
@@ -11338,6 +20118,10 @@ class FastEncodeProApp(QMainWindow):
                 clip_time = clip.in_point + (time - clip.start_time)
                 clip_time = max(clip.in_point, min(clip.out_point, clip_time))
                 self.video_widget.seek(int(clip_time * 1000), exact=False)
+        try:
+            self._maybe_refresh_fx_preview()
+        except Exception:
+            pass
 
     def toggle_play(self):
         if not self.video_widget:
@@ -11550,10 +20334,6 @@ class FastEncodeProApp(QMainWindow):
             vw = getattr(self, 'video_widget', None)
             rw = getattr(vw, '_gl_widget', None)
             if isinstance(rw, _EmbeddedMpvGLWidget):
-                try:
-                    rw._frame_ready.disconnect()
-                except Exception:
-                    pass
                 try:
                     rw.makeCurrent()
                 except Exception:
@@ -11787,6 +20567,10 @@ class FastEncodeProApp(QMainWindow):
         except Exception:
             pass
         self._fs_active = False
+        try:
+            self._update_preview_empty_state()
+        except Exception:
+            pass
         _fep_log('[fep-preview] exited in-place fullscreen')
 
     # -- R74: idle auto-hide. After 3 s without mouse movement, clicks,
@@ -11813,16 +20597,18 @@ class FastEncodeProApp(QMainWindow):
 
     def _fs_show_ui(self):
         """Restore chrome + cursor (activity while fullscreen, or on exit)."""
+        was_hidden = bool(getattr(self, '_fs_idle_hidden', False))
         self._fs_idle_hidden = False
         try:
             self._fs_idle_timer.stop()
         except Exception:
             pass
-        for w in self._fs_ui_children():
-            try:
-                w.setVisible(bool(getattr(w, '_fs_was_visible', True)))
-            except Exception:
-                pass
+        if was_hidden:
+            for w in self._fs_ui_children():
+                try:
+                    w.setVisible(bool(getattr(w, '_fs_was_visible', True)))
+                except Exception:
+                    pass
         try:
             self.unsetCursor()
         except Exception:
@@ -11868,7 +20654,7 @@ class FastEncodeProApp(QMainWindow):
             pos = QCursor.pos()
             last = getattr(self, '_fs_last_mouse', None)
             self._fs_last_mouse = QPoint(pos)
-            if last is not None and (pos - last).manhattanLength() > 0:
+            if last is not None and (pos - last).manhattanLength() > 3:
                 self._fs_activity()
         except Exception:
             pass
@@ -11935,15 +20721,239 @@ class FastEncodeProApp(QMainWindow):
             self.auto_apply_source_to_export_settings()
 
     def remove_from_timeline(self):
-        if self.timeline.selected_clip:
-            self.timeline.remove_clip(self.timeline.selected_clip)
+        if not self.timeline.selected_clip and getattr(self.timeline, 'selected_audio_clip', None):
+            ac = self.timeline.selected_audio_clip
+            if ac in self.timeline.audio_clips:
+                self.timeline.audio_clips.remove(ac)
+            self.timeline.selected_audio_clip = None
+            self.timeline._sync_track_counts()
+            self.timeline.update()
+            self._invalidate_timeline_preview()
+            return
+        clip = self.timeline.selected_clip
+        if not clip:
+            return
+        timeline_active = bool(getattr(self, 'is_timeline_mode', False)
+                               and getattr(self, '_play_uses_timeline_edl', False))
+        self.timeline.remove_clip(clip)
+        if timeline_active:
+            # R80: never rebuild the EDL (blocking libmpv loadfile) from a
+            # click handler - invalidate and let the next Play rebuild it.
+            self._invalidate_timeline_preview()
+        else:
             self.update_timeline_duration()
 
     def clear_timeline(self):
         reply = QMessageBox.question(self, "Clear Timeline", "Remove all clips from timeline?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.Yes:
+            timeline_active = bool(getattr(self, 'is_timeline_mode', False)
+                                   and getattr(self, '_play_uses_timeline_edl', False))
             self.timeline.clear_timeline()
+            self._fx_preview_size_cache = {}
+            self._fx_preview_sig = None
+            self._fx_gpu_mask_cache = {}
+            try:
+                if self.video_widget is not None:
+                    self.video_widget.set_fx_gl_state([])
+                    self.video_widget.set_video_filter("")
+            except Exception:
+                pass
+            if timeline_active:
+                self._invalidate_timeline_preview()
+            else:
+                self.update_timeline_duration()
+            self.rebuild_audio_mixer()
+
+    def _on_timeline_media_dropped(self, file_path, track_idx, start_time, is_audio):
+        if not file_path or not os.path.exists(file_path):
+            return
+        if is_audio:
+            dur = probe_audio_duration(file_path) or 10.0
+            _trk = max(0, int(track_idx))
+            _t_state = getattr(self, '_audio_track_mix_state', {}).get(_trk, {})
+            ac = AudioClip(
+                file_path, max(0.0, float(start_time)), dur, kind="MUSIC", track=_trk,
+                volume=float(_t_state.get('volume', 0.0)),
+                normalization=bool(_t_state.get('norm', False)),
+                muted=bool(_t_state.get('muted', False)),
+            )
+            self.timeline.audio_clips.append(ac)
+            self.timeline.selected_audio_clip = ac
+            self.timeline.selected_clip = None
+            self.timeline._sync_track_counts()
+            self.timeline.update()
             self.update_timeline_duration()
+            self.rebuild_audio_mixer()
+            self.select_mixer_track('audio', _trk)
+            self.status_label.setText(f"Dropped audio onto A{ac.track + 1} at {self.format_timecode(int(ac.start_time * 1000))}")
+        else:
+            clip = TimelineClip(file_path, max(0, int(track_idx)), max(0.0, float(start_time)))
+            self.timeline.add_clip(clip)
+            self.timeline.selected_clip = clip
+            self.timeline.selected_audio_clip = None
+            if not any(m.file_path == file_path for m in self.media_library):
+                try:
+                    mi = MediaLibraryItem(file_path)
+                    self.media_library.append(mi)
+                    self.media_list.addItem(mi.name)
+                except Exception:
+                    pass
+            if getattr(self, 'auto_proxy_enabled', True):
+                self.proxy_manager.add_job(file_path)
+            self.update_timeline_duration()
+            self.rebuild_audio_mixer()
+            self.select_mixer_track('video', 0)
+            if len(self.timeline.clips) == 1:
+                self.auto_apply_source_to_export_settings()
+            self.status_label.setText(f"Dropped {clip.name} onto V{clip.track + 1} at {self.format_timecode(int(clip.start_time * 1000))}")
+
+    def open_side_by_side_menu(self):
+        menu = QMenu(self)
+        menu.setStyleSheet("QMenu { background: #1f2937; color: white; } QMenu::item:selected { background: #3b82f6; }")
+        for pname, plabel in [
+            ("auto_sbs", "Auto Side-by-Side (Overlapping Clips)"),
+            ("interactive", "Move / Resize Selected Clip on Player"),
+            ("left", "Selected -> Left Half (50%)"),
+            ("right", "Selected -> Right Half (50%)"),
+            ("top", "Selected -> Top Half (50%)"),
+            ("bottom", "Selected -> Bottom Half (50%)"),
+            ("full", "Reset Selected to Full Frame"),
+        ]:
+            act = menu.addAction(plabel)
+            act.triggered.connect(lambda checked, p=pname: self.apply_clip_layout_preset(self.timeline.selected_clip, p))
+        menu.exec(QCursor.pos())
+
+    def apply_clip_layout_preset(self, clip, preset):
+        if preset == "auto_sbs":
+            self.auto_side_by_side()
+            return
+        if clip is None:
+            clip = getattr(self.timeline, 'selected_clip', None)
+        if clip is None:
+            QMessageBox.information(self, "Side-by-Side", "Select a video clip on the timeline first.")
+            return
+        if preset == "interactive":
+            self.toggle_layout_mode(clip)
+            return
+        presets = {
+            "left": (0.0, 0.0, 0.5, 1.0),
+            "right": (0.5, 0.0, 0.5, 1.0),
+            "top": (0.0, 0.0, 1.0, 0.5),
+            "bottom": (0.0, 0.5, 1.0, 0.5),
+            "full": None,
+        }
+        clip.layout_rect = presets.get(preset)
+        self.timeline.update()
+        self._schedule_project_change()
+        self.update_live_preview_filters()
+        self.status_label.setText(f"Layout updated ({preset}) for {clip.name}")
+
+    def auto_side_by_side(self):
+        t = float(getattr(self.timeline, 'playhead_position', 0.0) or 0.0)
+        overlapping = [c for c in self.timeline.clips if c.start_time <= t < c.get_end_time()]
+        if len(overlapping) < 2 and len(self.timeline.clips) >= 2:
+            # Pair the two most recent / first two clips at t=0 on V1 & V2
+            overlapping = sorted(self.timeline.clips, key=lambda c: (int(getattr(c, 'track', 0) or 0), c.start_time))[:2]
+            overlapping[0].track = 0
+            overlapping[1].track = 1
+            overlapping[1].start_time = overlapping[0].start_time
+        if len(overlapping) < 2:
+            QMessageBox.information(self, "Auto Side-by-Side", "Add at least two video clips on overlapping tracks (e.g., V1 and V2) to arrange side-by-side.")
+            return
+        overlapping = sorted(overlapping, key=lambda c: int(getattr(c, 'track', 0) or 0))
+        n = len(overlapping)
+        if n == 2:
+            overlapping[0].layout_rect = (0.0, 0.0, 0.5, 1.0)
+            overlapping[1].layout_rect = (0.5, 0.0, 0.5, 1.0)
+        elif n == 3:
+            overlapping[0].layout_rect = (0.0, 0.0, 0.3333, 1.0)
+            overlapping[1].layout_rect = (0.3333, 0.0, 0.3333, 1.0)
+            overlapping[2].layout_rect = (0.6666, 0.0, 0.3334, 1.0)
+        else:
+            cols = 2
+            rows = (n + 1) // 2
+            for idx, c in enumerate(overlapping):
+                r, col = divmod(idx, cols)
+                c.layout_rect = (col / cols, r / rows, 1.0 / cols, 1.0 / rows)
+        self.timeline._sync_track_counts()
+        self.timeline.update()
+        self._schedule_project_change()
+        self.update_live_preview_filters()
+        self.status_label.setText(f"Arranged {n} clips side-by-side.")
+
+    def toggle_layout_mode(self, clip=None):
+        if getattr(self, '_layout_mode', False):
+            self._cancel_layout_mode()
+            return
+        if clip is None:
+            clip = getattr(self.timeline, 'selected_clip', None)
+        if clip is None:
+            self.status_label.setText("Select a timeline clip first.")
+            return
+        vw = getattr(self, 'video_widget', None)
+        if vw is None or getattr(vw, 'mpv', None) is None:
+            self.status_label.setText("Preview is not ready yet.")
+            return
+        self._layout_mode = True
+        self._layout_clip = clip
+        self._layout_before = getattr(clip, 'layout_rect', None)
+        try:
+            disp = vw.video_display_widget()
+            dw, dh = max(1, disp.width()), max(1, disp.height())
+            nx, ny, nw, nh = getattr(clip, 'layout_rect', None) or (0.0, 0.0, 0.5, 1.0)
+            existing = QRect(int(nx * dw), int(ny * dh), max(16, int(nw * dw)), max(16, int(nh * dh)))
+            ov = vw.show_crop_overlay(True, existing_rect=existing, move_mode=True)
+            for sig in (ov.cropCommitted, ov.cropCancelled, ov.editFinished):
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
+            ov.cropCommitted.connect(self._on_layout_committed)
+            ov.cropCancelled.connect(self._cancel_layout_mode)
+            ov.editFinished.connect(self._finish_layout_mode)
+            self.status_label.setText("Side-by-Side: drag or resize the box on the player, then click Done.")
+        except Exception as e:
+            self._layout_mode = False
+            self.status_label.setText(f"Layout editor unavailable: {e}")
+
+    def _on_layout_committed(self, qrect):
+        clip = getattr(self, '_layout_clip', None)
+        vw = getattr(self, 'video_widget', None)
+        if clip is None or vw is None or qrect is None:
+            return
+        disp = vw.video_display_widget()
+        dw, dh = max(1.0, float(disp.width())), max(1.0, float(disp.height()))
+        nx = max(0.0, min(0.95, qrect.x() / dw))
+        ny = max(0.0, min(0.95, qrect.y() / dh))
+        nw = max(0.05, min(1.0 - nx, qrect.width() / dw))
+        nh = max(0.05, min(1.0 - ny, qrect.height() / dh))
+        clip.layout_rect = (round(nx, 4), round(ny, 4), round(nw, 4), round(nh, 4))
+        self.timeline.update()
+
+    def _finish_layout_mode(self):
+        self._layout_mode = False
+        self._layout_clip = None
+        self._layout_before = None
+        if getattr(self, 'video_widget', None):
+            self.video_widget.show_crop_overlay(False)
+        self._schedule_project_change()
+        self.update_live_preview_filters()
+        self.status_label.setText("Clip side-by-side position saved.")
+
+    def _cancel_layout_mode(self):
+        if not getattr(self, '_layout_mode', False):
+            return
+        clip = getattr(self, '_layout_clip', None)
+        if clip is not None:
+            clip.layout_rect = getattr(self, '_layout_before', None)
+            self.timeline.update()
+        self._layout_mode = False
+        self._layout_clip = None
+        self._layout_before = None
+        if getattr(self, 'video_widget', None):
+            self.video_widget.show_crop_overlay(False)
+        self.update_live_preview_filters()
+        self.status_label.setText("Side-by-side edit cancelled.")
 
     # --- ACCESSIBILITY AUTOMATION METHODS ---
 
@@ -12243,39 +21253,84 @@ class FastEncodeProApp(QMainWindow):
             return None, str(e)[:120]
 
     def _ai_cut_range(self, clip, t0, t1):
-        """Remove [t0, t1] from clip's track and close the gap (ripple)."""
+        """Remove [t0, t1] from clip's track and close the gap (ripple).
+
+        Handles cuts that touch a clip boundary (a scan candidate often starts
+        exactly where a later clip begins) by trimming the head/tail or
+        removing the whole clip, not only the interior split path.
+        """
         try:
             tl = self.timeline
             t0, t1 = min(t0, t1), max(t0, t1)
             if t1 - t0 < 0.05:
                 return "range too small to cut"
-            right1, msg = self._ai_split_clip_at(clip, t1)
+            if clip not in list(getattr(tl, 'clips', []) or []):
+                return "cut failed: clip is not on the timeline"
+            cs = float(clip.start_time)
+            ce = float(clip.get_end_time())
+            a = max(t0, cs)
+            b = min(t1, ce)
+            if b - a < 0.05:
+                return "range too small to cut"
+
+            def _shift_later(from_t, amount):
+                for c in list(tl.clips):
+                    try:
+                        if c is not clip and getattr(c, 'track', 0) == getattr(clip, 'track', 0) \
+                                and c.start_time >= from_t - 1e-6:
+                            c.start_time -= amount
+                    except Exception:
+                        pass
+
+            if a <= cs + 1e-6 and b >= ce - 1e-6:
+                try:
+                    tl.clips.remove(clip)
+                except Exception:
+                    pass
+                _shift_later(ce, ce - cs)
+                self._ripple_timeline_cut(clip, ce, ce - cs)
+                tl.update()
+                self.update_timeline_duration()
+                return "cut %s-%s and closed the gap" % (self._ai_fmt_tc(cs), self._ai_fmt_tc(ce))
+            if a <= cs + 1e-6:
+                amount = b - cs
+                clip.in_point = float(clip.in_point) + amount
+                _shift_later(b, amount)
+                self._ripple_timeline_cut(clip, b, amount)
+                tl.update()
+                self.update_timeline_duration()
+                return "cut %s-%s and closed the gap" % (self._ai_fmt_tc(cs), self._ai_fmt_tc(b))
+            if b >= ce - 1e-6:
+                amount = ce - a
+                ct = clip.timeline_time_to_clip_time(a)
+                if ct is None or not (clip.in_point < ct < clip.out_point):
+                    return "cut failed: range is outside the clip media"
+                clip.out_point = ct
+                _shift_later(ce, amount)
+                self._ripple_timeline_cut(clip, ce, amount)
+                tl.update()
+                self.update_timeline_duration()
+                return "cut %s-%s and closed the gap" % (self._ai_fmt_tc(a), self._ai_fmt_tc(ce))
+
+            # Validate both split points against the media before mutating the
+            # timeline, so a failure cannot leave a half-split clip behind.
+            if clip.timeline_time_to_clip_time(a) is None or clip.timeline_time_to_clip_time(b) is None:
+                return "cut failed: range is outside the clip media"
+            right1, msg = self._ai_split_clip_at(clip, b)
             if right1 is None:
-                # t1 past the clip end: just trim the tail instead.
-                ct = clip.timeline_time_to_clip_time(t0)
-                if ct is not None and clip.in_point < ct < clip.out_point:
-                    clip.out_point = ct
-                    tl.update()
-                    self.update_timeline_duration()
-                    return "trimmed tail from %s" % self._ai_fmt_tc(t0)
                 return "cut failed: %s" % msg
-            middle, msg2 = self._ai_split_clip_at(clip, t0)
+            middle, msg2 = self._ai_split_clip_at(clip, a)
             if middle is None:
                 return "cut failed: %s" % msg2
             try:
                 tl.clips.remove(middle)
             except Exception:
                 pass
-            gap = t1 - t0
-            for c in list(tl.clips):
-                try:
-                    if getattr(c, 'track', 0) == getattr(clip, 'track', 0) and c.start_time >= t1 - 1e-6:
-                        c.start_time -= gap
-                except Exception:
-                    pass
+            _shift_later(b, b - a)
+            self._ripple_timeline_cut(clip, b, b - a)
             tl.update()
             self.update_timeline_duration()
-            return "cut %s-%s and closed the gap" % (self._ai_fmt_tc(t0), self._ai_fmt_tc(t1))
+            return "cut %s-%s and closed the gap" % (self._ai_fmt_tc(a), self._ai_fmt_tc(b))
         except Exception as e:
             return "cut failed: %s" % str(e)[:120]
 
@@ -12303,6 +21358,8 @@ class FastEncodeProApp(QMainWindow):
 
     def toggle_crop_mode(self):
         """Crop button: draw a rectangle right on the player for the selected clip."""
+        if getattr(self, '_sparkle_move_mode', False):
+            self._cancel_sparkle_move()
         if getattr(self, '_crop_mode', False):
             self._cancel_crop_mode()
             self.status_label.setText("Crop cancelled.")
@@ -12325,10 +21382,26 @@ class FastEncodeProApp(QMainWindow):
             vw.set_video_filter("")
         except Exception:
             pass
+        self._crop_before = (getattr(clip, 'crop', None),
+                             float(getattr(clip, 'rotation', 0) or 0))
         self._crop_mode = True
         self._crop_clip = clip
+        # Crop mode works in source pixels and blanks the preview filters;
+        # hide the GPU overlay too so it cannot draw over the crop rectangle.
         try:
-            ov = vw.show_crop_overlay(True)
+            _disp = self._fx_gpu_display()
+            if _disp is not None:
+                _disp.set_fx_gl_state([])
+        except Exception:
+            pass
+        try:
+            _existing = None
+            try:
+                if getattr(clip, 'crop', None):
+                    _existing = vw.map_video_rect_to_overlay(clip.crop)
+            except Exception:
+                _existing = None
+            ov = vw.show_crop_overlay(True, existing_rect=_existing)
             try:
                 ov.cropCommitted.disconnect()
             except Exception:
@@ -12337,12 +21410,20 @@ class FastEncodeProApp(QMainWindow):
                 ov.cropCancelled.disconnect()
             except Exception:
                 pass
+            try:
+                ov.editFinished.disconnect()
+            except Exception:
+                pass
             ov.cropCommitted.connect(self._on_crop_committed)
             ov.cropCancelled.connect(self._cancel_crop_mode)
-            self.status_label.setText("Crop: drag a rectangle on the video. Right-click / Esc cancels.")
+            ov.editFinished.connect(self._finish_crop_mode)
+            self.status_label.setText(
+                "Crop: drag a rectangle, then drag again to adjust. "
+                "Click Done when finished; Esc cancels.")
         except Exception as e:
             self._crop_mode = False
             self._crop_clip = None
+            self._crop_before = None
             self.status_label.setText(f"Crop unavailable: {e}")
             try:
                 self.update_live_preview_filters()
@@ -12350,11 +21431,20 @@ class FastEncodeProApp(QMainWindow):
                 pass
 
     def _cancel_crop_mode(self):
-        """Leave crop mode, restoring normal preview filters. No-op when not cropping."""
+        """Leave crop mode and restore the geometry from before this edit."""
         if not getattr(self, '_crop_mode', False):
             return
+        clip = getattr(self, '_crop_clip', None)
+        before = getattr(self, '_crop_before', None)
         self._crop_mode = False
         self._crop_clip = None
+        self._crop_before = None
+        if clip is not None and before is not None:
+            try:
+                clip.crop, clip.rotation = before
+                self.timeline.update()
+            except Exception:
+                pass
         try:
             if getattr(self, 'video_widget', None):
                 self.video_widget.show_crop_overlay(False)
@@ -12364,36 +21454,56 @@ class FastEncodeProApp(QMainWindow):
             self.update_live_preview_filters()
         except Exception:
             pass
+        try:
+            self.status_label.setText("Crop cancelled.")
+        except Exception:
+            pass
+
+    def _finish_crop_mode(self):
+        """Done: keep the last crop and return to the normal preview."""
+        if not getattr(self, '_crop_mode', False):
+            return
+        self._crop_mode = False
+        self._crop_clip = None
+        self._crop_before = None
+        try:
+            if getattr(self, 'video_widget', None):
+                self.video_widget.show_crop_overlay(False)
+        except Exception:
+            pass
+        try:
+            self.update_live_preview_filters()
+        except Exception:
+            pass
+        try:
+            self.status_label.setText("Crop applied.")
+        except Exception:
+            pass
 
     def _on_crop_committed(self, qrect):
+        """Apply a crop box immediately but stay in crop mode until Done."""
         try:
+            if not getattr(self, '_crop_mode', False):
+                return
             vw = getattr(self, 'video_widget', None)
             clip = getattr(self, '_crop_clip', None)
-            self._crop_mode = False
-            self._crop_clip = None
-            try:
-                if vw:
-                    vw.show_crop_overlay(False)
-            except Exception:
-                pass
-            if clip is not None and vw is not None and qrect.width() >= 4 and qrect.height() >= 4:
+            if clip is None or vw is None:
+                return
+            if qrect.width() >= 4 and qrect.height() >= 4:
                 vrect = vw.map_overlay_rect_to_video(qrect)
                 if vrect:
                     clip.crop = vrect
-                    self.status_label.setText(
-                        f"Crop {int(vrect[2])}x{int(vrect[3])} set on '{clip.name}'.")
                     try:
                         self.timeline.update()
                     except Exception:
                         pass
+                    self.status_label.setText(
+                        f"Crop {int(vrect[2])}x{int(vrect[3])} set on '{clip.name}'. "
+                        "Drag again to adjust, or click Done.")
                 else:
                     self.status_label.setText(
                         "Crop failed: couldn't map the box to video pixels.")
                     _fep_log('[fep-preview] crop mapping returned None; box dropped')
-            try:
-                self.update_live_preview_filters()
-            except Exception:
-                pass
         except Exception as e:
             try:
                 self.status_label.setText(f"Crop failed: {e}")
@@ -12426,6 +21536,385 @@ class FastEncodeProApp(QMainWindow):
         except Exception:
             pass
         self.status_label.setText(f"Crop + rotation cleared on '{clip.name}'.")
+
+    # ---------- FEATS1: draggable sparkle glow ----------
+    def _sparkle_layers(self):
+        return [l for l in (getattr(self, 'fx_layers', []) or [])
+                if isinstance(l, dict)
+                and l.get('preset') in ('sparkle', 'shooting')]
+
+    def toggle_sparkle_move(self):
+        """Sparkle button: drag the glow (and its stars) around the player."""
+        if getattr(self, '_sparkle_move_mode', False):
+            self._cancel_sparkle_move()
+            return
+        layers = self._sparkle_layers()
+        if not layers:
+            layer = self.add_fx_layer(fx_new_layer('sparkle'))
+            if layer is None:
+                self.status_label.setText(
+                    'Add a Sparkle layer in FX Studio first, then drag it.')
+                return
+            layers = [layer]
+            self.status_label.setText(
+                'Sparkle added - it covers the whole video; cut out faces/areas in FX Studio.')
+        self.begin_sparkle_move(str(layers[-1].get('id')))
+
+    def _sparkle_overlay_holes(self, vw, layer):
+        """Layer cut-outs mapped into overlay pixels (for the editor)."""
+        out = []
+        try:
+            vpx = vw.video_upright_size()
+            if not vpx or not vpx[0] or not vpx[1]:
+                return out
+            for hx, hy, hw, hh in fx_holes_value(layer):
+                r = vw.map_display_rect_to_overlay(
+                    (hx * vpx[0], hy * vpx[1], hw * vpx[0], hh * vpx[1]))
+                if r is not None:
+                    out.append(r)
+        except Exception:
+            pass
+        return out
+
+    def begin_sparkle_move(self, layer_id=None, reopen=None):
+        """Show the movable glow box on the player for one sparkle layer."""
+        vw = getattr(self, 'video_widget', None)
+        if vw is None or getattr(vw, 'mpv', None) is None:
+            self.status_label.setText(
+                'Preview is not ready - play the clip once, then drag the glow.')
+            return False
+        layer = None
+        for cand in self._sparkle_layers():
+            if str(cand.get('id')) == str(layer_id):
+                layer = cand
+                break
+        if layer is None:
+            return False
+        if getattr(self, '_crop_mode', False):
+            self._cancel_crop_mode()
+        try:
+            vpx = vw.video_upright_size()
+        except Exception:
+            vpx = (0, 0)
+        if not vpx or not vpx[0] or not vpx[1]:
+            self.status_label.setText(
+                'Sparkle: the preview has no video yet - play once, then drag.')
+            return False
+        _orig_area = fx_area_value(layer)
+        area = _orig_area or (0.0, 0.0, 1.0, 1.0)
+        self._sparkle_before = {
+            'area': list(_orig_area) if _orig_area is not None else None,
+            'holes': [list(h) for h in fx_holes_value(layer)],
+        }
+        self._sparkle_move_mode = True
+        self._sparkle_mode = 'move'
+        self._sparkle_move_layer = layer
+        self._sparkle_reopen = reopen
+        try:
+            rect = vw.map_display_rect_to_overlay(
+                (area[0] * vpx[0], area[1] * vpx[1],
+                 area[2] * vpx[0], area[3] * vpx[1]))
+            ov = vw.show_crop_overlay(
+                True, rect, move_mode=True,
+                holes=self._sparkle_overlay_holes(vw, layer))
+            try:
+                ov.cropCommitted.disconnect()
+            except Exception:
+                pass
+            try:
+                ov.cropCancelled.disconnect()
+            except Exception:
+                pass
+            try:
+                ov.editFinished.disconnect()
+            except Exception:
+                pass
+            ov.cropCommitted.connect(self._on_sparkle_moved)
+            ov.cropCancelled.connect(self._cancel_sparkle_move)
+            ov.editFinished.connect(self._finish_sparkle_edit)
+        except Exception as exc:
+            self._sparkle_move_mode = False
+            self._sparkle_mode = None
+            self._sparkle_move_layer = None
+            self.status_label.setText('Sparkle drag unavailable: %s' % exc)
+            return False
+        self.status_label.setText(
+            'Sparkle: drag a handle to resize, drag inside to move. '
+            'Click Done when finished; Esc cancels.')
+        return True
+
+    def begin_sparkle_cutout(self, layer_id=None, reopen=None):
+        """Draw an exclusion box: the sparkle stops inside it (face, hands)."""
+        vw = getattr(self, 'video_widget', None)
+        if vw is None or getattr(vw, 'mpv', None) is None:
+            self.status_label.setText(
+                'Preview is not ready - play the clip once, then cut out areas.')
+            return False
+        layer = None
+        for cand in self._sparkle_layers():
+            if str(cand.get('id')) == str(layer_id):
+                layer = cand
+                break
+        if layer is None:
+            return False
+        if getattr(self, '_crop_mode', False):
+            self._cancel_crop_mode()
+        try:
+            vpx = vw.video_upright_size()
+        except Exception:
+            vpx = (0, 0)
+        if not vpx or not vpx[0] or not vpx[1]:
+            self.status_label.setText(
+                'Sparkle: the preview has no video yet - play once, then cut out areas.')
+            return False
+        _orig_area = fx_area_value(layer)
+        area = _orig_area or (0.0, 0.0, 1.0, 1.0)
+        self._sparkle_before = {
+            'area': list(_orig_area) if _orig_area is not None else None,
+            'holes': [list(h) for h in fx_holes_value(layer)],
+        }
+        self._sparkle_move_mode = True
+        self._sparkle_mode = 'cutout'
+        self._sparkle_move_layer = layer
+        self._sparkle_reopen = reopen
+        try:
+            rect = vw.map_display_rect_to_overlay(
+                (area[0] * vpx[0], area[1] * vpx[1],
+                 area[2] * vpx[0], area[3] * vpx[1]))
+            ov = vw.show_crop_overlay(
+                True, rect, cutout_mode=True,
+                holes=self._sparkle_overlay_holes(vw, layer))
+            try:
+                ov.cropCommitted.disconnect()
+            except Exception:
+                pass
+            try:
+                ov.cropCancelled.disconnect()
+            except Exception:
+                pass
+            try:
+                ov.holeDeleteRequested.disconnect()
+            except Exception:
+                pass
+            try:
+                ov.editFinished.disconnect()
+            except Exception:
+                pass
+            ov.cropCommitted.connect(self._on_sparkle_cutout)
+            ov.cropCancelled.connect(self._cancel_sparkle_move)
+            ov.holeDeleteRequested.connect(self._delete_sparkle_hole)
+            ov.editFinished.connect(self._finish_sparkle_edit)
+        except Exception as exc:
+            self._sparkle_move_mode = False
+            self._sparkle_mode = None
+            self._sparkle_move_layer = None
+            self.status_label.setText('Sparkle cut-out unavailable: %s' % exc)
+            return False
+        self.status_label.setText(
+            'Sparkle: drag a box over anything the effect must NOT cover. '
+            'Right-click a cut-out to remove it. Click Done when finished; '
+            'Esc cancels.')
+        return True
+
+    def _end_sparkle_move(self):
+        self._sparkle_move_mode = False
+        self._sparkle_mode = None
+        self._sparkle_before = None
+        layer = getattr(self, '_sparkle_move_layer', None)
+        self._sparkle_move_layer = None
+        try:
+            self.video_widget.show_crop_overlay(False)
+        except Exception:
+            pass
+        reopen = getattr(self, '_sparkle_reopen', None)
+        self._sparkle_reopen = None
+        if reopen is not None:
+            # The panel was hidden during the whole edit, so its area slider
+            # and cut-out count are stale.  Refresh before showing it again.
+            try:
+                reopen._refresh_list(select_id=(layer or {}).get('id'))
+            except Exception:
+                pass
+            try:
+                QTimer.singleShot(0, reopen.show)
+            except Exception:
+                pass
+        return layer
+
+    def _finish_sparkle_edit(self):
+        if not getattr(self, '_sparkle_move_mode', False):
+            return
+        self._end_sparkle_move()
+        self.status_label.setText('Sparkle edit finished.')
+
+    def _cancel_sparkle_move(self):
+        if not getattr(self, '_sparkle_move_mode', False):
+            return
+        _mode = getattr(self, '_sparkle_mode', None)
+        layer = getattr(self, '_sparkle_move_layer', None)
+        before = getattr(self, '_sparkle_before', None)
+        if layer is not None and before is not None:
+            try:
+                layer['area'] = (list(before['area'])
+                                 if before.get('area') is not None else None)
+                layer['holes'] = [list(h) for h in (before.get('holes') or [])]
+                self.fx_layers_changed()
+            except Exception:
+                pass
+        self._end_sparkle_move()
+        self.status_label.setText(
+            'Sparkle cut-out cancelled.' if _mode == 'cutout'
+            else 'Sparkle move cancelled.')
+
+    def _on_sparkle_moved(self, qrect):
+        if not getattr(self, '_sparkle_move_mode', False):
+            return
+        layer = getattr(self, '_sparkle_move_layer', None)
+        vw = getattr(self, 'video_widget', None)
+        try:
+            vpx = vw.video_upright_size()
+            vrect = vw.map_overlay_rect_to_display(qrect)
+        except Exception:
+            vpx, vrect = (0, 0), None
+        if layer is None or not vrect or not vpx or not vpx[0] or not vpx[1]:
+            self.status_label.setText('Sparkle move failed: no video box.')
+            return
+        clean = fx_area_value({'area': [vrect[0] / float(vpx[0]),
+                                        vrect[1] / float(vpx[1]),
+                                        vrect[2] / float(vpx[0]),
+                                        vrect[3] / float(vpx[1])]})
+        if clean is None:
+            self.status_label.setText('Sparkle move failed: bad box.')
+            return
+        if clean[2] >= 0.99 and clean[3] >= 0.99:
+            layer['area'] = None
+        else:
+            layer['area'] = list(clean)
+        try:
+            self.fx_layers_changed()
+        except Exception:
+            pass
+        # Stay in the overlay: another release can adjust it again.  Done is
+        # the only action that closes the editor and reopens the studio.
+        try:
+            ov = getattr(vw, '_crop_overlay', None)
+            if ov is not None:
+                ov.set_existing(qrect)
+        except Exception:
+            pass
+        self.status_label.setText(
+            'Sparkle glow: %d%% x %d%% of the frame. Drag again or click Done.'
+            % (int(round(clean[2] * 100)), int(round(clean[3] * 100))))
+
+    def _on_sparkle_cutout(self, qrect):
+        if not getattr(self, '_sparkle_move_mode', False):
+            return
+        if getattr(self, '_sparkle_mode', None) != 'cutout':
+            return
+        layer = getattr(self, '_sparkle_move_layer', None)
+        vw = getattr(self, 'video_widget', None)
+        try:
+            vpx = vw.video_upright_size()
+            vrect = vw.map_overlay_rect_to_display(qrect)
+        except Exception:
+            vpx, vrect = (0, 0), None
+        if layer is None or not vrect or not vpx or not vpx[0] or not vpx[1]:
+            self.status_label.setText('Sparkle cut-out failed: no video box.')
+            return
+        clean = fx_holes_value({'holes': [[vrect[0] / float(vpx[0]),
+                                           vrect[1] / float(vpx[1]),
+                                           vrect[2] / float(vpx[0]),
+                                           vrect[3] / float(vpx[1])]]})
+        if layer is None:
+            return
+        if not clean:
+            self.status_label.setText('Sparkle cut-out failed: box too small.')
+            return
+        holes = [list(h) for h in fx_holes_value(layer)]
+        if len(holes) >= 12:
+            self.status_label.setText(
+                'Sparkle: 12 cut-outs is the limit - clear some first.')
+            return
+        holes.append(list(clean[0]))
+        layer['holes'] = holes
+        try:
+            self.fx_layers_changed()
+        except Exception:
+            pass
+        try:
+            ov = getattr(vw, '_crop_overlay', None)
+            if ov is not None:
+                ov.set_holes(self._sparkle_overlay_holes(vw, layer))
+        except Exception:
+            pass
+        self.status_label.setText(
+            'Sparkle cut-out added: %d%% x %d%% stays clean. '
+            'Drag another box or click Done.'
+            % (int(round(clean[0][2] * 100)), int(round(clean[0][3] * 100))))
+
+    def _delete_sparkle_hole(self, index):
+        """Remove one cut-out while the cut-out overlay is still open."""
+        if (not getattr(self, '_sparkle_move_mode', False)
+                or getattr(self, '_sparkle_mode', None) != 'cutout'):
+            return
+        layer = getattr(self, '_sparkle_move_layer', None)
+        if layer is None:
+            return
+        holes = [list(h) for h in fx_holes_value(layer)]
+        try:
+            holes.pop(int(index))
+        except (IndexError, ValueError, TypeError):
+            return
+        layer['holes'] = holes
+        try:
+            self.fx_layers_changed()
+        except Exception:
+            pass
+        try:
+            ov = self.video_widget._crop_overlay
+            if ov is not None:
+                ov.set_holes(self._sparkle_overlay_holes(self.video_widget, layer))
+        except Exception:
+            pass
+        # The panel is hidden during cut-out mode, but it is the same object
+        # that reopens on cancel/finish. Refresh it now or it would come back
+        # with the pre-delete count and Undo acting on the wrong hole.
+        try:
+            _dlg = getattr(self, '_fx_studio_dlg', None)
+            if _dlg is not None:
+                _dlg._refresh_list(select_id=layer.get('id'))
+        except Exception:
+            pass
+        self.status_label.setText(
+            'Sparkle cut-out removed (%d left).' % len(holes))
+
+    def clear_sparkle_holes(self, layer_id=None, reopen=None):
+        """Remove every manual cut-out from a sparkle layer."""
+        layer = None
+        for cand in self._sparkle_layers():
+            if str(cand.get('id')) == str(layer_id):
+                layer = cand
+                break
+        if layer is None:
+            return False
+        layer['holes'] = []
+        try:
+            self.fx_layers_changed()
+        except Exception:
+            pass
+        try:
+            _dlg = getattr(self, '_fx_studio_dlg', None)
+            if _dlg is not None:
+                _dlg._refresh_list(select_id=layer.get('id'))
+        except Exception:
+            pass
+        self.status_label.setText('Sparkle cut-outs cleared.')
+        if reopen is not None:
+            try:
+                QTimer.singleShot(0, reopen.show)
+            except Exception:
+                pass
+        return True
 
     def timelapse_selected_clip_dialog(self):
         """Time-lapse button: pick a speed, render the selected clip sped up."""
@@ -12623,7 +22112,7 @@ class FastEncodeProApp(QMainWindow):
     # ---------- undo ----------
     def _ai_snapshot(self):
         """One-level undo snapshot of timeline clips + color/FX state."""
-        data = {'clips': [], 'text': [], 'audio': [], 'settings': {}}
+        data = {'clips': [], 'text': [], 'audio': [], 'settings': {}, 'fx': [], 'retry': []}
         try:
             tl = self.timeline
             for c in list(getattr(tl, 'clips', []) or []):
@@ -12639,9 +22128,10 @@ class FastEncodeProApp(QMainWindow):
                     'size': getattr(t, 'font_size', 48),
                     'x': getattr(t, 'x', '(w-text_w)/2'), 'y': getattr(t, 'y', '(h-text_h)-50')})
             for a in list(getattr(tl, 'audio_clips', []) or []):
-                data['audio'].append({
-                    'path': getattr(a, 'file_path', ''), 'start': getattr(a, 'start_time', 0.0),
-                    'duration': getattr(a, 'duration', 0.0)})
+                try:
+                    data['audio'].append(a.to_dict())
+                except Exception:
+                    pass
             s = {}
             try:
                 s['bw'] = bool(self.app_settings.value('color_bw_mode', False, type=bool))
@@ -12656,6 +22146,15 @@ class FastEncodeProApp(QMainWindow):
                 w = getattr(self, attr, None)
                 s[attr] = w.currentText() if w is not None else 'Off'
             data['settings'] = s
+            try:
+                data['fx'] = [dict(l) for l in (getattr(self, 'fx_layers', []) or []) if isinstance(l, dict)]
+            except Exception:
+                data['fx'] = []
+            try:
+                data['retry'] = [(float(m[0]), float(m[1]))
+                                 for m in (getattr(tl, 'retry_markers', []) or [])]
+            except Exception:
+                data['retry'] = []
         except Exception:
             pass
         self._ai_undo_snapshot = data
@@ -12688,9 +22187,20 @@ class FastEncodeProApp(QMainWindow):
             tl.audio_clips = []
             for a in snap.get('audio', []):
                 try:
-                    tl.audio_clips.append(AudioClip(a['path'], a['start'], a['duration']))
+                    tl.audio_clips.append(AudioClip(a['path'], a['start'], a['duration'],
+                                                    kind=a.get('kind', 'VO')))
                 except Exception:
                     pass
+            try:
+                tl.retry_markers = [tuple(m) for m in (snap.get('retry', []) or [])]
+            except Exception:
+                tl.retry_markers = []
+            try:
+                self.fx_layers = [x for x in (fx_normalize_layer(v) for v in snap.get('fx', [])) if x]
+                tl.video_fx_layers = [dict(x) for x in self.fx_layers]
+                self._fx_preview_sig = None
+            except Exception:
+                pass
             s = snap.get('settings', {})
             for attr in ('color_brightness_slider', 'color_contrast_slider',
                          'color_saturation_slider', 'color_gamma_slider'):
@@ -12734,32 +22244,105 @@ class FastEncodeProApp(QMainWindow):
 
     # ---------- capability help ----------
     def show_ai_capabilities(self):
-        QMessageBox.information(self, "AI Assistant - What I Can Do",
-            "I only do what the app can actually do - nothing is invented. "
-            "You always review the plan before anything runs, and you can undo it after.\n\n"
-            "CUTS (give timecodes like 1:23 or 90 seconds):\n"
-            "\u2022 split at 1:23 / split clip 2 at 0:45 and 2:10\n"
-            "\u2022 cut from 1:00 to 1:30 (removes it and closes the gap)\n"
-            "\u2022 keep only from 0:10 to 0:20\n"
-            "\u2022 cut the first 10 seconds / cut the last 5 seconds\n"
-            "\u2022 timelapse from 1:00 to 1:30 at 8x / timelapse clip 2 at 4x\n"
-            "\u2022 trim start to 1:00 / trim end to 2:30 / trim edges\n\n"
-            "COLOR & FILTERS:\n"
-            "\u2022 make it brighter / darker / warmer / cooler\n"
-            "\u2022 more contrast / vivid / muted / cinematic / vintage / black and white\n"
-            "\u2022 denoise / sharpen / deflicker (add 'light' or 'heavy')\n"
-            "\u2022 balance (auto color balance) / reset filters\n\n"
-            "AUDIO:\n"
-            "\u2022 normalize / volume up / volume down / mute / unmute\n"
-            "\u2022 volume to -6db / sync audio\n\n"
-            "TIMELINE:\n"
-            "\u2022 add a 2 second dissolve / fade all / move clip 2 to 45 seconds\n"
-            "\u2022 add text \"hello\" at 5 seconds for 3 seconds\n"
-            "\u2022 select clip 2 / remove clip / clear timeline\n"
-            "\u2022 mark in / mark out / record voiceover / export\n\n"
-            "TARGETING: \"clip 2\", \"the interview clip\", \"last clip\", or \"all clips\".\n"
-            "No clip named? It uses the selected clip, else the first one.\n\n"
-            "Example: 'on clip 2, cut from 1:00 to 1:30, make it warmer, normalize and export'")
+        dlg = QDialog(self)
+        dlg.setWindowTitle("AI Box — Commands & Clickable Guide")
+        dlg.setMinimumSize(700, 560)
+        dlg.setStyleSheet(
+            "QDialog { background: #0d0d13; color: #e8e8ef; }"
+            "QLabel { color: #e8e8ef; }"
+            "QScrollArea { border: none; background: transparent; }"
+            "QPushButton.exampleBtn { text-align: left; padding: 7px 12px; background: #161824;"
+            " border: 1px solid rgba(125,249,255,0.22); border-radius: 7px; color: #dbeafe; font-size: 12px; }"
+            "QPushButton.exampleBtn:hover { background: #1f2438; border-color: #7df9ff; }"
+        )
+        root = QVBoxLayout(dlg)
+        root.setContentsMargins(18, 16, 18, 14)
+        root.setSpacing(10)
+
+        head = QLabel("🤖 AI Box — What I Can Do")
+        head.setStyleSheet("font-size: 18px; font-weight: 800; color: #7df9ff;")
+        root.addWidget(head)
+        sub = QLabel("Click any example below to drop it straight into the AI box. You always review the plan before anything runs, and Undo reverses it.")
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color: rgba(255,255,255,0.62); font-size: 12px;")
+        root.addWidget(sub)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        ilay = QVBoxLayout(inner)
+        ilay.setSpacing(12)
+
+        sections = [
+            ("✨ Intro Studio (Styles, VFX, FX Studio Filters & Synth SFX)", [
+                'make a 5 second twinkling stars intro titled "Welcome Back" with sparkle SFX',
+                'create a gaming intro titled "Live Now" with shooting stars and whoosh boom',
+                'make a cinematic intro saying "Episode 12" with letterbox and sub boom',
+                'make a retro intro titled "Throwback" with VHS glitch and riser',
+                'open intro studio',
+            ]),
+            ("🎨 FX Studio Video Filter Layers", [
+                'make the filter pink with a sparkle effect',
+                'add a pink sparkle filter for 5 seconds at 12:00',
+                'add shooting stars and glow from 0:10 to 0:25',
+                'add a vignette / grain / blur / pixelate / VHS / border / letterbox / sepia',
+            ]),
+            ("✂️ Cuts, Trims & Speed", [
+                'split at 1:23',
+                'cut from 1:00 to 1:30',
+                'cut the first 10 seconds / cut the last 5 seconds',
+                'timelapse from 1:00 to 1:30 at 8x',
+                'find and cut out my deaths',
+            ]),
+            ("🎛️ Color, Audio & Timeline", [
+                'make it warmer and more vivid',
+                'normalize and set volume to -6db',
+                'add text "Subscribe!" at 5 seconds for 3 seconds',
+                'add a 2 second dissolve',
+                'on clip 2, cut from 1:00 to 1:30, make it warmer, normalize and export',
+            ]),
+        ]
+
+        def _use_example(txt):
+            try:
+                self.ai_prompt_input.setText(txt)
+                self.ai_prompt_input.setFocus()
+            except Exception:
+                pass
+            dlg.accept()
+
+        for title, items in sections:
+            t_lbl = QLabel(title)
+            t_lbl.setStyleSheet("font-size: 13px; font-weight: 800; color: #00ff88; margin-top: 4px;")
+            ilay.addWidget(t_lbl)
+            for ex in items:
+                btn = QPushButton("▸  " + ex)
+                btn.setProperty("class", "exampleBtn")
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.clicked.connect(lambda _=False, t=ex: _use_example(t))
+                ilay.addWidget(btn)
+
+        tip = QLabel("Tip: Target specific clips with 'clip 2', 'last clip', or 'all clips'. No clip named uses the selected clip.")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: rgba(255,255,255,0.48); font-size: 11px; margin-top: 6px;")
+        ilay.addWidget(tip)
+        ilay.addStretch(1)
+        scroll.setWidget(inner)
+        root.addWidget(scroll, stretch=1)
+
+        close_row = QHBoxLayout()
+        open_intro_b = QPushButton("Open Intro Studio")
+        open_intro_b.setMinimumHeight(34)
+        open_intro_b.clicked.connect(lambda: (dlg.accept(), self.open_intro_builder()))
+        close_b = QPushButton("Close")
+        close_b.setMinimumHeight(34)
+        close_b.setStyleSheet("background: #00ff88; color: black; font-weight: 800; border-radius: 7px; padding: 0 20px;")
+        close_b.clicked.connect(dlg.accept)
+        close_row.addWidget(open_intro_b)
+        close_row.addStretch()
+        close_row.addWidget(close_b)
+        root.addLayout(close_row)
+        dlg.exec()
 
     # ---------- plan builder ----------
     def _ai_build_plan(self, prompt):
@@ -12767,28 +22350,88 @@ class FastEncodeProApp(QMainWindow):
         text = (prompt or "").strip()
         if not text:
             return []
-        # 1) pull out quoted text first (quotes may contain time-like words)
+        # 1) pull out the intro title and the text-overlay string separately.
+        # They are different things: a quoted intro title must never become the
+        # caption text, and a caption quote must never become the intro title.
         quoted = ""
+        intro_title = ""
+        text_quote = ""
+        _intro_trig = r'\b(intro|opening sequence|title card|title sequence)\b'
+        _title_trig = r'(?:that says|saying|titled|called|named|that reads|reads|title\s*[:=])\s+(.+)'
+        _text_trig = r'\btext\b[^\'"]*[\'"]([^\'"]+)[\'"]'
+        _spans = []
         try:
-            m = _re.search(r'"([^"]+)"', text)
-            if m:
-                quoted = m.group(1).strip()
+            _has_intro = bool(_re.search(_intro_trig, text, flags=_re.IGNORECASE))
+            if _has_intro:
+                _mt = _re.search(_title_trig, text, flags=_re.IGNORECASE)
+                if _mt:
+                    _clause = _mt.group(1)
+                    # Closing quote must be followed by a break, so an
+                    # apostrophe inside a title ("It's a test") does not end it.
+                    _qm = _re.match(r'\s*(["\'])(.+?)\1(?=\s|$|[.,;:!?])', _clause)
+                    if _qm:
+                        intro_title = _qm.group(2).strip()
+                        _s = _mt.start(1) + _qm.start()
+                        _spans.append((_s, _mt.start(1) + _qm.end(), '__INTROTITLE__'))
+                    else:
+                        _title_text = _clause.strip()
+                        # "play", "show", "stop", "move" etc. are common
+                        # title words ("welcome back and play again"); only
+                        # unambiguous edit verbs end an unquoted title.
+                        _title_text = _re.split(
+                            r'\s+and\s+(?=(?:make|add|cut|remove|export|apply|use|set|put|render|scan|find|change|turn|'
+                            r'normalize|mute|unmute|fade|split|trim|keep|timelapse|denoise|sharpen|deflicker|balance|'
+                            r'reset|select|mark|zoom|record|enable|disable)\b)',
+                            _title_text, flags=_re.IGNORECASE)[0].strip(' ."\'')
+                        if _title_text:
+                            intro_title = _title_text
+                            _s = _mt.start(1)
+                            _spans.append((_s, _s + len(_title_text), '__INTROTITLE__'))
+            # The overlay/caption quote is the quoted text after the word "text".
+            _tm = _re.search(_text_trig, text, flags=_re.IGNORECASE)
+            if _tm:
+                text_quote = _tm.group(1).strip()
+                _spans.append((_tm.start(1), _tm.end(1), '__TEXT__'))
             else:
-                m2 = _re.search(r"'([^']+)'", text)
-                if m2:
-                    quoted = m2.group(1).strip()
+                _tm2 = _re.search(r'\btext\s*[:\-]\s*([^\'"]+)', text, flags=_re.IGNORECASE)
+                if _tm2 and not _has_intro:
+                    text_quote = _tm2.group(1).strip().split(' and ')[0][:120]
+                    if text_quote:
+                        _spans.append((_tm2.start(1), _tm2.start(1) + len(text_quote), '__TEXT__'))
+            if text_quote:
+                quoted = text_quote
+            elif not intro_title:
+                # Standalone quote (e.g. a text overlay that omits the word "text").
+                m = _re.search(r'"([^"]+)"', text)
+                if m:
+                    quoted = m.group(1).strip()
+                    _spans.append((m.start(), m.end(), '__QUOTE__'))
                 else:
-                    m3 = _re.search(r'text\s*[:\-]\s*(.+)', text, flags=_re.IGNORECASE)
-                    if m3:
-                        quoted = m3.group(1).strip()[:120]
-            if quoted:
-                text = text.replace('"%s"' % quoted, '__QUOTE__', 1)
-                text = text.replace("'%s'" % quoted, '__QUOTE__', 1)
+                    m2 = _re.search(r"'(.+?)'(?=\s|$|[.,;:!?])", text)
+                    if m2:
+                        quoted = m2.group(1).strip()
+                        _spans.append((m2.start(), m2.end(), '__QUOTE__'))
+            # Apply from right to left so earlier spans stay valid.
+            for _s, _e, _rep in sorted(_spans, key=lambda x: x[0], reverse=True):
+                if 0 <= _s < _e <= len(text):
+                    text = text[:_s] + _rep + text[_e:]
         except Exception:
             quoted = ""
         low = text.lower()
         # 2) global clip target ("clip 2", "the interview clip", "all clips")
         target = self._ai_target_spec(low)
+        # 2b) prompt-wide FX context: clauses are split on "and", so the
+        # colour and the "faint tint" intent must survive into their clause.
+        try:
+            self._ai_fx_color = ai_color_from_text(low)
+            self._ai_fx_soft = bool(self._ai_fx_color and
+                                    ('make it ' in low or 'make the ' in low
+                                     or 'make this ' in low) and
+                                    any(k in low for k in ('sparkle', 'glitter', 'shimmer',
+                                                           'twinkle', 'gradient', 'glow')))
+        except Exception:
+            self._ai_fx_color = None
+            self._ai_fx_soft = False
         # 3) protect ranges so chunk-splitting can't break "A to B" / "A and B"
         ranges = {}
         low = self._ai_protect_ranges(low, ranges)
@@ -12816,16 +22459,19 @@ class FastEncodeProApp(QMainWindow):
 
         for ch in chunks:
             ch = ch.replace('__quote__', '"%s"' % quoted if quoted else '')
+            ch = ch.replace('__introtitle__', '"%s"' % intro_title if intro_title else '')
             if _re.match(r"^(don't|do not|no|without|never)\b", ch):
                 continue
-            self._ai_plan_chunk(ch, plan, _add, quoted, ranges, target, _target_for, ctx)
+            self._ai_plan_chunk(ch, plan, _add, quoted, ranges, target, _target_for, ctx,
+                                intro_title=intro_title)
         try:
             self._ai_quoted_text = quoted
         except Exception:
             pass
         return plan
 
-    def _ai_plan_chunk(self, ch, plan, _add, quoted, ranges, target, _target_for, ctx):
+    def _ai_plan_chunk(self, ch, plan, _add, quoted, ranges, target, _target_for, ctx,
+                       intro_title=''):
         import re as _re
         clip, clabel, is_all = _target_for(ch)
         tcs = self._ai_find_timecodes(ch)
@@ -12837,6 +22483,134 @@ class FastEncodeProApp(QMainWindow):
                 _add("noop", "%s: skipped (%s)" % (op_label, clabel))
                 return None
             return clip
+
+        # --- R81: death / retry / loading-screen cleanup (review first) ---
+        if _re.search(r'\b(deaths?|died|die|dies|retry|retries|respawn|respawns)\b', ch):
+            _add('scan_retries',
+                 'Scan for death / retry / still-screen moments - you review the list before any cut')
+            return
+
+        # --- Intro Studio: open dialog or generate custom intro with VFX/SFX/FX Studio filters ---
+        if _re.search(r'\b(open|launch|show)\b.*\bintro\b', ch):
+            _add('open_intro_studio', 'Open the Intro Studio creator dialog')
+            return
+        if _re.search(r'\b(intro|opening sequence|title card|title sequence)\b', ch):
+            _style = ('twinkling' if any(w in ch for w in ('twinkl', 'star', 'sparkl', 'glitter', 'fairy')) else
+                      'gaming' if any(w in ch for w in ('gaming', 'esport', 'arcade')) else
+                      'tech' if any(w in ch for w in ('tech', 'cyber', 'futur')) else
+                      'sunset' if 'sunset' in ch else
+                      'cinematic' if 'cinematic' in ch else
+                      'glitch' if 'glitch' in ch else
+                      'retro' if 'retro' in ch else
+                      'minimal' if 'minimal' in ch else 'neon')
+            _dur = 5.0
+            _md = _re.search(r'(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)\b', ch)
+            if _md:
+                try:
+                    _dur = max(1.0, min(30.0, float(_md.group(1))))
+                except Exception:
+                    pass
+            _title = intro_title or quoted or ''
+            if not _title:
+                _mt = _re.search(r'(?:that says|saying|titled|title|that reads|reads)\s+([^,;]+)', ch)
+                if _mt:
+                    _title = _mt.group(1).strip(' ."\'')[:60]
+            if not _title:
+                _title = 'Welcome back'
+            elif _title.islower():
+                _title = _title.title()
+            _anim = ('typewriter' if 'typewriter' in ch else
+                     'slide_up' if 'slide up' in ch else
+                     'slide_down' if 'slide down' in ch else
+                     'zoom' if ('zoom' in ch or 'pop' in ch) else
+                     'glitch' if 'glitch' in ch else
+                     'cinematic' if 'cinematic' in ch else
+                     INTRO_STYLES[_style].get('animation', 'fade'))
+            _sfx = ('none' if any(w in ch for w in ('silent', 'no sound', 'no audio', 'mute')) else
+                    'twinkle' if any(w in ch for w in ('twinkl', 'sparkl', 'fairy', 'star')) else
+                    'whoosh_boom' if ('whoosh' in ch and 'boom' in ch) else
+                    'whoosh' if 'whoosh' in ch else
+                    'sub_boom' if ('boom' in ch or 'bass' in ch or 'impact' in ch) else
+                    'riser' if 'riser' in ch else
+                    'glitch_zap' if ('zap' in ch or 'glitch sound' in ch) else
+                    'chime' if 'chime' in ch else
+                    INTRO_STYLES[_style].get('sfx', 'none'))
+            _vfx = dict(INTRO_STYLES[_style].get('vfx', {}))
+            if 'vignette' in ch: _vfx['vignette'] = True
+            if 'scanline' in ch: _vfx['scanlines'] = True
+            if 'grain' in ch: _vfx['grain'] = True
+            if 'grid' in ch: _vfx['grid'] = True
+            if 'letterbox' in ch or 'bars' in ch: _vfx['letterbox'] = True
+            if 'rgb' in ch: _vfx['rgb_split'] = True
+            if 'neon border' in ch: _vfx['neon_border'] = True
+            _fxf = dict(INTRO_STYLES[_style].get('fx_filters', {}))
+            for _fk, _kws in (
+                ('sparkle', ('sparkl', 'twinkl', 'glitter', 'star')),
+                ('shooting', ('shooting star', 'meteor', 'stars')),
+                ('glow', ('glow', 'bloom')),
+                ('blur', ('blur', 'soft')),
+                ('pixelate', ('pixel', '8bit', '8-bit')),
+                ('sharpen', ('sharpen', 'crisp')),
+                ('vhs', ('vhs',)),
+                ('border', ('border', 'frame')),
+                ('sepia', ('sepia',)),
+                ('bw', ('black and white', 'b&w', 'monochrome')),
+                ('tint', ('tint', 'wash')),
+            ):
+                if any(kw in ch for kw in _kws):
+                    _fxf[_fk] = True
+            _accent = INTRO_STYLES[_style]['accent']
+            for _cname, _chex in AI_FX_COLORS.items():
+                if _cname in ch:
+                    _accent = _chex
+                    break
+            _ins = ('library' if ('library only' in ch or 'save only' in ch) else
+                    'playhead' if 'at playhead' in ch else 'prepend')
+            _p = {
+                'title': _title, 'subtitle': '', 'duration': _dur, 'style': _style,
+                'animation': _anim, 'accent': _accent, 'vfx': _vfx, 'fx_filters': _fxf,
+                'audio_mode': 'none' if _sfx == 'none' else 'sfx', 'sfx_preset': _sfx,
+                'insert_mode': _ins,
+            }
+            _extras = []
+            if _fxf.get('sparkle'): _extras.append('sparkle')
+            if _fxf.get('shooting'): _extras.append('shooting stars')
+            if _sfx != 'none': _extras.append(f'SFX: {_sfx}')
+            _ex_txt = (' [' + ', '.join(_extras) + ']') if _extras else ''
+            _add('intro', 'Create a %gs %s intro "%s"%s (%s)' %
+                 (_dur, _style, _title, _ex_txt, _ins),
+                 params=_p)
+            return
+
+        # --- R81: layered video FX (tint / sparkle / glow / ranged filters) ---
+        _fx_start = _fx_end = None
+        if has_range:
+            _fx_start, _fx_end = ranges[range_keys[0]]
+        else:
+            _mdur = _re.search(
+                r'for\s+(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes)\b', ch)
+            if _mdur:
+                try:
+                    _n = float(_mdur.group(1)) * (60.0 if _mdur.group(2).startswith('m') else 1.0)
+                    _span = _mdur.span()
+                    _tcs_use = [t for t in tcs if not (_span[0] <= t[0] < _span[1])]
+                    _at = _tcs_use[0][2] if _tcs_use else float(
+                        getattr(self.timeline, 'playhead_position', 0.0) or 0.0)
+                    _fx_start, _fx_end = _at, _at + _n
+                except Exception:
+                    pass
+            elif tcs:
+                _fx_start = tcs[0][2]
+        _fx_layers = ai_fx_layers_from_text(
+            ch, start=_fx_start, end=_fx_end,
+            color_hint=getattr(self, '_ai_fx_color', None),
+            soft_tint_hint=getattr(self, '_ai_fx_soft', False))
+        if _fx_layers:
+            for _layer in _fx_layers:
+                _add('fx_layer', 'Add FX: %s (%s)' %
+                     (_layer['name'], fx_layer_range_text(_layer)),
+                     params={'layer': _layer})
+            return
 
         # --- undo ---
         if ch.strip() in ("undo", "undo that", "undo ai", "undo last") or "undo last ai" in ch:
@@ -13122,7 +22896,7 @@ class FastEncodeProApp(QMainWindow):
                 lbl = 'Add text "%s"' % quoted
                 if at is not None:
                     lbl += " at %s for %ss" % (self._ai_fmt_tc(at), dur)
-                _add("text", lbl, params={"at": at, "dur": dur})
+                _add("text", lbl, params={"at": at, "dur": dur, "text": quoted})
             else:
                 _add("text", "Add text overlay (asks for words)")
             return
@@ -13169,7 +22943,7 @@ class FastEncodeProApp(QMainWindow):
         # --- fallback: orphan timecode after a cut verb was already handled above;
         # anything else unrecognized is reported, never guessed. ---
         if quoted and "text" in ch and not any(p["key"] == "text" for p in plan):
-            _add("text", 'Add text "%s"' % quoted, params={"at": None, "dur": 5.0})
+            _add("text", 'Add text "%s"' % quoted, params={"at": None, "dur": 5.0, "text": quoted})
 
     def _ai_confirm_plan(self, prompt, plan):
         """Big-button review dialog. Returns True only on explicit Apply."""
@@ -13439,7 +23213,8 @@ class FastEncodeProApp(QMainWindow):
                     self.auto_sync_audio_tracks()
                     results.append("sync: launched")
                 elif key == "text":
-                    if quoted:
+                    payload = str(params.get("text") or quoted or "")
+                    if payload:
                         try:
                             start = float(params.get("at") if params.get("at") is not None
                                           else (getattr(self.timeline, 'playhead_position', 0.0) or 0.0))
@@ -13449,10 +23224,10 @@ class FastEncodeProApp(QMainWindow):
                             dur = float(params.get("dur") or 5.0)
                         except Exception:
                             dur = 5.0
-                        tc = TextClip(quoted, start, dur)
+                        tc = TextClip(payload, start, dur)
                         self.timeline.text_clips.append(tc)
                         self.timeline.update()
-                        self.status_label.setText("Added text overlay: '%s...'" % quoted[:20])
+                        self.status_label.setText("Added text overlay: '%s...'" % payload[:20])
                         results.append("text: added")
                     else:
                         self.add_text_overlay()
@@ -13463,6 +23238,23 @@ class FastEncodeProApp(QMainWindow):
                 elif key == "reset":
                     self.reset_all_filters()
                     results.append("reset: done")
+                elif key == "fx_layer":
+                    _clean = fx_normalize_layer(params.get("layer") or {})
+                    if _clean is not None:
+                        self.add_fx_layer(_clean)
+                        results.append("FX: %s (%s)" %
+                                       (_clean["name"], fx_layer_range_text(_clean)))
+                    else:
+                        results.append("FX: skipped (bad layer)")
+                elif key == "open_intro_studio":
+                    self.open_intro_builder()
+                    results.append("Intro Studio: opened")
+                elif key == "intro":
+                    self.create_intro_from_spec(params)
+                    results.append("intro: rendering in the background")
+                elif key == "scan_retries":
+                    self.open_retry_scanner()
+                    results.append("retry scan: opened for review")
                 elif key == "move":
                     if clip is None:
                         results.append("move: skipped (no clip)")
@@ -13603,15 +23395,928 @@ class FastEncodeProApp(QMainWindow):
         except Exception as e:
             self.status_label.setText(f"âŒ Failed to save recording: {e}")
 
+    # ===================== R81: AI CUT STUDIO =====================
+    # ---- R93: face-aware sparkle -------------------------------------------
+    def _fx_face_wanted(self, layers):
+        """Sparkle layers that asked to stay off faces."""
+        out = []
+        for layer in (layers or []):
+            if (not isinstance(layer, dict)
+                    or layer.get('preset') not in ('sparkle', 'shooting')):
+                continue
+            if not layer.get('protect_faces', True):
+                continue
+            out.append(layer)
+        return out
+
+    def _fx_face_spans_preview(self):
+        """[(path, source_start, span, time_offset)] for what the player shows.
+
+        The timeline EDL concatenates clips back to back, so its clock is the
+        running sum of trimmed durations, not clip.start_time. Media preview
+        plays the file itself, so its clock is source time.
+        """
+        spans = []
+        try:
+            if getattr(self, '_play_uses_timeline_edl', False):
+                cum = 0.0
+                for clip in sorted(getattr(self.timeline, 'clips', []) or [],
+                                   key=lambda c: c.start_time):
+                    length = float(clip.get_trimmed_duration() or 0)
+                    if length <= 0.05:
+                        continue
+                    path = clip.file_path
+                    try:
+                        candidate = self.proxy_manager.get_proxy(path)
+                        if candidate and os.path.exists(candidate):
+                            path = candidate
+                    except Exception:
+                        pass
+                    spans.append((path, float(clip.in_point), length,
+                                  cum - float(clip.in_point)))
+                    cum += length
+            else:
+                path = getattr(getattr(self, 'video_widget', None),
+                               'current_file', '') or ''
+                if (path and os.path.exists(path)
+                        and not path.lower().endswith('.edl')):
+                    spans.append((path, 0.0, 0.0, 0.0))
+        except Exception:
+            spans = []
+        return spans
+
+    def _fx_face_lookup(self, path, start, span, queue):
+        """Cached segments for one span, queueing a background scan if cold."""
+        jobs = getattr(self, '_fx_face_jobs', None)
+        if jobs is None:
+            jobs = {}
+            self._fx_face_jobs = jobs
+        key = fx_face_cache_key(path, start, span)
+        with _FACE_LOCK:
+            hit = _FACE_TRACK_CACHE.get(key)
+        if hit is not None:
+            jobs.pop(key, None)
+            return hit[0], hit[1]
+        # Keep the request itself, not just its key: a span that arrives while
+        # a scan is running has to be picked up by the next scan pass.
+        if key not in jobs:
+            jobs[key] = (path, start, span)
+            queue.append((path, start, span))
+        return [], 'scanning'
+
+    def _fx_face_start_jobs(self, queue):
+        jobs = getattr(self, '_fx_face_jobs', None)
+        if jobs is None:
+            jobs = {}
+            self._fx_face_jobs = jobs
+        for path, start, span in (queue or []):
+            jobs[fx_face_cache_key(path, start, span)] = (path, start, span)
+        if not jobs:
+            return
+        thread = getattr(self, '_fx_face_thread', None)
+        if thread is not None and thread.isRunning():
+            return
+        try:
+            self._fx_face_thread = FXFaceScanThread(list(jobs.items()), self)
+            self._fx_face_thread.progress.connect(self._fx_face_progress)
+            self._fx_face_thread.finished.connect(
+                self._fx_face_thread.deleteLater)
+            self._fx_face_thread.start()
+        except Exception:
+            self._fx_face_thread = None
+
+    def _fx_face_progress(self, text):
+        if text:
+            try:
+                self.status_label.setText(text)
+            except Exception:
+                pass
+            return
+        # Detach the finished thread first so spans queued while it ran get a
+        # fresh pass, then rebuild the preview with whatever is cached now.
+        self._fx_face_thread = None
+        self._fx_preview_sig = None
+        try:
+            self.update_live_preview_filters()
+        except Exception:
+            pass
+
+    def _fx_gpu_display(self):
+        """GL preview widget that can host the GPU FX overlay, or None."""
+        try:
+            disp = self.video_widget.video_display_widget()
+        except Exception:
+            disp = None
+        if disp is None:
+            return None
+        if not hasattr(disp, 'set_fx_gl_state'):
+            return None
+        return disp
+
+    def _fx_gpu_mask_image(self, area, holes, boxes):
+        """Small white/black keep-out texture: white = effect allowed."""
+        if area is None and not holes and not boxes:
+            img = QImage(1, 1, QImage.Format.Format_RGBA8888)
+            img.fill(QColor(255, 255, 255))
+            return img
+        W, H = 256, 144
+        img = QImage(W, H, QImage.Format.Format_RGBA8888)
+        img.fill(QColor(255, 255, 255))
+        p = QPainter(img)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0))
+            if area:
+                ax, ay, aw, ah = [max(0.0, min(1.0, float(v))) for v in area]
+                p.drawRect(0, 0, W, int(round(ay * H)))
+                p.drawRect(0, int(round((ay + ah) * H)), W, H)
+                p.drawRect(0, int(round(ay * H)), int(round(ax * W)),
+                           int(round(ah * H)))
+                p.drawRect(int(round((ax + aw) * W)), int(round(ay * H)),
+                           W, int(round(ah * H)))
+            for hx, hy, hw, hh in (holes or []):
+                p.drawRect(int(round(hx * W)), int(round(hy * H)),
+                           max(1, int(round(hw * W))),
+                           max(1, int(round(hh * H))))
+            for bx, by, bw, bh in (boxes or []):
+                p.drawRect(int(round(bx * W)), int(round(by * H)),
+                           max(1, int(round(bw * W))),
+                           max(1, int(round(bh * H))))
+        finally:
+            p.end()
+        _div = 16 if area else 4
+        small = img.scaled(max(6, W // _div), max(6, H // _div),
+                           Qt.AspectRatioMode.IgnoreAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation)
+        return small.scaled(W, H, Qt.AspectRatioMode.IgnoreAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation)
+
+    def _fx_gpu_states(self, t):
+        """Active Shooting Stars as shader uniforms + keep-out masks."""
+        if t is None:
+            try:
+                t = float(self.video_widget.position() or 0) / 1000.0
+            except Exception:
+                t = 0.0
+        try:
+            tracks = self._fx_face_tracks_for_preview(self.fx_layers)
+        except Exception:
+            tracks = {}
+        cache = getattr(self, '_fx_gpu_mask_cache', None)
+        if cache is None:
+            cache = {}
+            self._fx_gpu_mask_cache = cache
+        out = []
+        try:
+            layers = list(self.fx_layers or [])
+        except Exception:
+            layers = []
+        for layer in layers:
+            if not isinstance(layer, dict):
+                continue
+            preset = layer.get('preset')
+            # Sparkle keeps its original CPU-generated sprite look.  Only the
+            # newer Shooting Stars effect runs in the GPU overlay; this also
+            # keeps Sparkle preview and export on the same renderer.
+            if preset not in ('sparkle', 'shooting'):
+                continue
+            try:
+                if not fx_layer_active(layer, t):
+                    continue
+            except Exception:
+                continue
+            boxes = []
+            for seg in (tracks.get(str(layer.get('id')), []) or []):
+                try:
+                    t0, t1, bx, by, bw, bh = seg
+                    if float(t0) - 0.02 <= t <= float(t1) + 0.02:
+                        boxes.append((float(bx), float(by),
+                                      float(bw), float(bh)))
+                except Exception:
+                    continue
+            boxes = boxes[:150]
+            area = fx_area_value(layer)
+            holes = fx_holes_value(layer)
+            key = (tuple(round(float(v), 3) for v in (area or ())),
+                   tuple(tuple(round(float(v), 3) for v in h) for h in holes),
+                   tuple(tuple(round(float(v), 3) for v in b) for b in boxes))
+            ent = cache.get(str(layer.get('id')))
+            if ent is None or ent[0] != key:
+                img = self._fx_gpu_mask_image(area, holes, boxes)
+                cache[str(layer.get('id'))] = (key, img)
+            else:
+                img = ent[1]
+            i = fx_intensity(layer)
+            gain = 0.50 + 0.45 * i
+            try:
+                r, g, b = fx_hex_to_rgb(
+                    fx_clean_color(layer.get('color'), '#ffd1ec'))
+            except Exception:
+                r, g, b = 255, 209, 236
+            out.append({
+                'id': str(layer.get('id')),
+                'mask': img,
+                'mask_key': key,
+                'area': tuple(area) if area else (0.0, 0.0, 0.0, 0.0),
+                'color': (r / 255.0, g / 255.0, b / 255.0),
+                'gain': float(gain),
+                'pink': float(fx_pink_value(layer)),
+                'speed': float(fx_layer_speed(layer)),
+                'intensity': float(i),
+                'seed': float(fx_layer_seed(layer, 0) % 1000),
+                'shooting': 1.0 if preset == 'shooting' else 0.0,
+                'bg_only': 1.0 if layer.get('bg_only', True) else 0.0,
+            })
+        # The mask cache only needs the layers that still exist.
+        keep = {s['id'] for s in out}
+        for k in list(cache):
+            if k not in keep:
+                cache.pop(k, None)
+        return out
+
+    def _fx_gpu_failed(self):
+        """Shader failed on this driver: rebuild the preview on the CPU path."""
+        self._fx_preview_sig = None
+        try:
+            self.update_live_preview_filters()
+        except Exception:
+            pass
+
+    def _fx_face_tracks_for_preview(self, layers):
+        wanted = self._fx_face_wanted(layers)
+        if not wanted:
+            return {}
+        if not fx_face_available():
+            if not getattr(self, '_fx_face_warned', False):
+                self._fx_face_warned = True
+                self.log('Face protection off: opencv-python is not installed '
+                         '(pip install opencv-python-headless).')
+            return {}
+        queue = []
+        merged = []
+        for path, start, span, offset in self._fx_face_spans_preview():
+            segs, _status = self._fx_face_lookup(path, start, span, queue)
+            if segs:
+                merged.extend(fx_face_tracks_shift(segs, offset))
+        self._fx_face_start_jobs(queue)
+        if not merged:
+            return {}
+        merged = _fx_face_cap(merged, 150)
+        # Face boxes are source-normalised.  The preview may be cropped and
+        # rotated, and the GPU mask lives in that output frame, so map the
+        # boxes through the same geometry the player is showing.
+        try:
+            _gclip = self._geometry_clip_for_preview()
+            if _gclip is not None:
+                _src = self.video_widget.video_params_size()
+                _out = self.video_widget.video_out_size()
+                if (_src and _out and _src[0] > 0 and _src[1] > 0
+                        and _out[0] > 0 and _out[1] > 0):
+                    merged = fx_face_canvas_map(
+                        merged, _src, _out,
+                        getattr(_gclip, 'crop', None),
+                        getattr(_gclip, 'rotation', 0))
+        except Exception:
+            pass
+        return {str(l.get('id')): merged for l in wanted}
+
+    def _fx_face_tracks_for_export(self, layers, clips, canvas_w=1920,
+                                   canvas_h=1080):
+        """Kept for callers on the window; the render engine is not one."""
+        return fx_face_tracks_for_export(layers, clips, self.log,
+                                         canvas_w, canvas_h)
+
+    def _fx_preview_time(self):
+        """Timeline seconds for FX range decisions, or None in media preview."""
+        try:
+            if getattr(self, '_play_uses_timeline_edl', False):
+                return float(getattr(self.video_widget, '_position_ms', 0) or 0) / 1000.0
+            if getattr(self, 'is_timeline_mode', False):
+                clip = getattr(self.timeline, 'selected_clip', None)
+                if clip is not None:
+                    pos_s = float(getattr(self.video_widget, '_position_ms', 0) or 0) / 1000.0
+                    return float(clip.start_time) + max(0.0, pos_s - float(clip.in_point))
+                return float(getattr(self.timeline, 'playhead_position', 0.0) or 0.0)
+        except Exception:
+            pass
+        return None
+
+    def _maybe_refresh_fx_preview(self):
+        """Swap the preview FX chain only when the set of active layers changes."""
+        if getattr(self, '_crop_mode', False):
+            return
+        # The GPU pass reads its layer state every frame; push the latest
+        # masks here so faces/cut-outs track while the playhead moves. If the
+        # backend switches (GL init fails, software fallback, or GL returns),
+        # rebuild once so sparkle moves between the GPU and CPU paths.
+        try:
+            _disp = self._fx_gpu_display()
+            _on = bool(_disp is not None and _disp.fx_gpu_available())
+        except Exception:
+            _disp = None
+            _on = False
+        _was = getattr(self, '_fx_gpu_was_on', None)
+        if _on != _was:
+            self._fx_preview_sig = None
+            try:
+                self.update_live_preview_filters()
+            except Exception:
+                pass
+            return
+        if _on:
+            try:
+                _disp.set_fx_gl_state(
+                    self._fx_gpu_states(self._fx_preview_time()))
+            except Exception:
+                pass
+        try:
+            t = self._fx_preview_time()
+            sig = tuple(sorted(
+                (str(l.get('id', '')), str(l.get('preset', '')),
+                 str(l.get('color', '')), str(l.get('color2', '')),
+                 int(l.get('intensity', 0) or 0), int(l.get('speed', 0) or 0),
+                 int(l.get('pink', 0) or 0), str(l.get('area')),
+                 bool(l.get('protect_faces')))
+                for l in (self.fx_layers or [])
+                if isinstance(l, dict) and fx_layer_active(l, t)))
+        except Exception:
+            return
+        if sig != getattr(self, '_fx_preview_sig', None):
+            self._fx_preview_sig = sig
+            try:
+                self.update_live_preview_filters()
+            except Exception:
+                pass
+
+    def _sync_fx_layers_to_timeline(self):
+        try:
+            self.timeline.video_fx_layers = [dict(l) for l in (self.fx_layers or [])]
+            self.timeline.update()
+        except Exception:
+            pass
+
+    def fx_layers_changed(self):
+        self._sync_fx_layers_to_timeline()
+        self._fx_preview_sig = None
+        try:
+            self.update_live_preview_filters()
+        except Exception:
+            pass
+        n = len(getattr(self, 'fx_layers', []) or [])
+        if n:
+            self.status_label.setText('FX: %d layer%s - export applies them at the right times.' %
+                                      (n, '' if n == 1 else 's'))
+        else:
+            self.status_label.setText('FX: no layers.')
+        self._schedule_project_change()
+
+    def add_fx_layer(self, layer):
+        clean = fx_normalize_layer(layer)
+        if clean is None:
+            return None
+        self.fx_layers.append(clean)
+        self.fx_layers_changed()
+        return clean
+
+    def remove_fx_layer(self, layer_id):
+        before = len(self.fx_layers)
+        self.fx_layers = [l for l in self.fx_layers if str(l.get('id')) != str(layer_id)]
+        if len(self.fx_layers) != before:
+            self.fx_layers_changed()
+            return True
+        return False
+
+    def clear_fx_layers(self):
+        if not self.fx_layers:
+            return
+        self.fx_layers = []
+        self.fx_layers_changed()
+
+    def open_fx_studio(self):
+        # Non-modal on purpose: the panel has to stay usable while the
+        # glow is dragged on the player, and edits apply live.
+        dlg = getattr(self, '_fx_studio_dlg', None)
+        if dlg is None:
+            dlg = FXStudioDialog(self)
+            self._fx_studio_dlg = dlg
+        else:
+            try:
+                dlg._refresh_list()
+            except Exception:
+                pass
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def open_intro_builder(self):
+        dlg = IntroBuilderDialog(self)
+        dlg.exec()
+
+    def _project_canvas_size(self):
+        try:
+            settings = self.get_settings()
+            idx = int(settings.get('export_res_index', 0) or 0)
+            res = {1: (1920, 1080), 2: (2560, 1440), 3: (3840, 2160),
+                   4: (3840, 1600), 5: (5120, 2880), 6: (7680, 4320),
+                   7: (1080, 1080), 8: (1080, 1350)}
+            if idx in res:
+                return res[idx]
+        except Exception:
+            pass
+        try:
+            if self.timeline.clips:
+                _pc = primary_source_clip(self.timeline.clips) or self.timeline.clips[0]
+                sz = (frame_size_after_geometry(
+                          _pc.file_path, getattr(_pc, 'crop', None),
+                          getattr(_pc, 'rotation', 0))
+                      or probe_display_size(_pc.file_path)
+                      or probe_video_size(_pc.file_path))
+                if sz:
+                    return sz
+        except Exception:
+            pass
+        return (1920, 1080)
+
+    def _resolve_intro_canvas_size(self, orientation='auto_pool'):
+        mode = str(orientation or 'auto_pool').lower()
+        if mode == 'landscape':
+            return (1920, 1080)
+        if mode == 'landscape_4k':
+            return (3840, 2160)
+        if mode == 'vertical':
+            return (1080, 1920)
+        if mode == 'square':
+            return (1080, 1080)
+        if mode == 'auto_pool':
+            try:
+                for m in list(getattr(self, 'media_library', []) or []):
+                    mp = getattr(m, 'file_path', '')
+                    if mp and os.path.isfile(mp):
+                        sz = probe_display_size(mp) or probe_video_size(mp)
+                        if sz and sz[0] > 0 and sz[1] > 0:
+                            return (int(sz[0]), int(sz[1]))
+            except Exception:
+                pass
+        return self._project_canvas_size()
+
+    def create_intro_from_spec(self, params):
+        """Queue an intro render from AI plan params / the Intro Studio dialog."""
+        params = dict(params or {})
+        try:
+            if params.get('width') and params.get('height'):
+                w, h = int(params['width']), int(params['height'])
+            else:
+                w, h = self._resolve_intro_canvas_size(params.get('orientation', 'auto_pool'))
+            scale = min(1.0, 3840.0 / max(1, w), 2160.0 / max(1, h))
+            w, h = max(320, int(w * scale)), max(240, int(h * scale))
+            try:
+                fps = float(self.get_settings().get('timeline_fps', 60.0) or getattr(self, '_auto_source_fps', 60.0) or 60.0)
+            except Exception:
+                fps = 60.0
+            style = str(params.get('style') or 'neon').lower()
+            if style not in INTRO_STYLES:
+                style = 'neon'
+            spec = dict(params)
+            spec.update({
+                'title': str(params.get('title') or 'Welcome back')[:80],
+                'subtitle': str(params.get('subtitle') or '')[:90],
+                'tagline': str(params.get('tagline') or '')[:90],
+                'duration': max(1.0, min(30.0, float(params.get('duration', 5.0) or 5.0))),
+                'style': style,
+                'width': w, 'height': h, 'fps': fps,
+                'image': params.get('image') or '',
+                'insert_mode': str(params.get('insert_mode') or 'prepend'),
+            })
+            self._last_intro_insert_mode = spec['insert_mode']
+            self._start_intro_render(spec)
+            return spec
+        except Exception as exc:
+            QMessageBox.critical(self, 'Intro Studio', 'Could not start the intro render: %s' % exc)
+            return None
+
+    def _start_intro_render(self, spec):
+        if getattr(self, '_intro_thread', None) is not None and self._intro_thread.isRunning():
+            QMessageBox.information(self, 'Intro Studio', 'An intro is already rendering - wait for it to finish.')
+            return
+        try:
+            dest = os.path.join(intro_output_dir(), 'intro_%s.mp4' % time.strftime('%Y%m%d_%H%M%S'))
+            from PyQt6.QtWidgets import QProgressDialog
+            dlg = QProgressDialog('Rendering your intro with FFmpeg...', '', 0, 0, self)
+            dlg.setWindowTitle('Intro Studio')
+            dlg.setCancelButton(None)
+            dlg.setWindowModality(Qt.WindowModality.WindowModal)
+            dlg.setMinimumDuration(0)
+            dlg.setMinimumWidth(420)
+            dlg.show()
+            self._intro_progress = dlg
+            th = IntroRenderThread(spec, dest, self)
+            th.done.connect(self._intro_ready)
+            th.failed.connect(self._intro_failed)
+            self._intro_thread = th
+            th.start()
+        except Exception as exc:
+            QMessageBox.critical(self, 'Intro Studio', 'Could not start the intro render: %s' % exc)
+
+    def _intro_ready(self, path, duration):
+        try:
+            if self._intro_progress is not None:
+                self._intro_progress.close()
+        except Exception:
+            pass
+        self._intro_progress = None
+        try:
+            mode = str(getattr(self, '_last_intro_insert_mode', 'prepend') or 'prepend')
+            self._insert_intro_clip(path, duration, insert_mode=mode)
+        except Exception as exc:
+            QMessageBox.critical(self, 'Intro Studio', 'The intro rendered but could not be added: %s' % exc)
+
+    def _intro_failed(self, message):
+        try:
+            if self._intro_progress is not None:
+                self._intro_progress.close()
+        except Exception:
+            pass
+        self._intro_progress = None
+        self.status_label.setText('Intro render failed.')
+        QMessageBox.critical(self, 'Intro render failed', str(message)[:800])
+
+    def _insert_intro_clip(self, path, duration, insert_mode='prepend'):
+        dur = max(0.5, float(duration))
+        try:
+            if not any(getattr(m, 'file_path', '') == path for m in self.media_library):
+                item = MediaLibraryItem(path)
+                self.media_library.append(item)
+                self.media_list.addItem(item.name)
+        except Exception:
+            pass
+        if insert_mode == 'library':
+            self.status_label.setText('Intro saved to Media Library (%.1fs).' % dur)
+            QMessageBox.information(self, 'Intro saved',
+                                    'Your %.1fs intro was saved to the Media Library.\n%s' % (dur, path))
+            return
+        try:
+            self._ai_snapshot()
+            self.ai_undo_btn.setEnabled(True)
+        except Exception:
+            pass
+        if insert_mode == 'playhead':
+            ph = max(0.0, float(getattr(self.timeline, 'playhead_position', 0.0) or 0.0))
+            clip = TimelineClip(path, 0, 0.0, 0.0, dur, dur)
+            clip.start_time = ph
+            clip.is_intro = True
+            self.timeline.add_clip(clip)
+            self.timeline.selected_clip = clip
+            self.update_timeline_duration()
+            self.timeline.update()
+            self.status_label.setText('Intro added at playhead (%.1fs).' % ph)
+            QMessageBox.information(self, 'Intro added',
+                                    'Your %.1fs intro was placed at %.1fs on the timeline.' % (dur, ph))
+            return
+        # Default: prepend at 00:00 and shift everything right
+        for c in list(getattr(self.timeline, 'clips', []) or []):
+            c.start_time = float(c.start_time) + dur
+        for t in list(getattr(self.timeline, 'text_clips', []) or []):
+            t.start_time = float(t.start_time) + dur
+        for a in list(getattr(self.timeline, 'audio_clips', []) or []):
+            a.start_time = float(a.start_time) + dur
+        for layer in (self.fx_layers or []):
+            for key in ('start', 'end'):
+                if layer.get(key) is not None:
+                    try:
+                        layer[key] = float(layer[key]) + dur
+                    except Exception:
+                        pass
+        try:
+            self.timeline.retry_markers = [
+                (float(m[0]) + dur, float(m[1]) + dur)
+                for m in list(getattr(self.timeline, 'retry_markers', []) or [])]
+        except Exception:
+            pass
+        clip = TimelineClip(path, 0, 0.0, 0.0, dur, dur)
+        clip.is_intro = True
+        try:
+            self.timeline.clips.insert(0, clip)
+        except Exception:
+            self.timeline.add_clip(clip)
+        self.timeline.selected_clip = clip
+        self.update_timeline_duration()
+        self.timeline.update()
+        self.fx_layers_changed()
+        self.status_label.setText('Intro added at 00:00 (%.1fs) - other clips shifted right.' % dur)
+        QMessageBox.information(self, 'Intro added',
+                                'Your %.1fs intro is at 00:00.\n\nEverything else shifted right by %.1fs.' %
+                                (dur, dur))
+
+    def _retry_scan_target(self, file_path=None):
+        if file_path and os.path.isfile(str(file_path)):
+            return str(file_path)
+        try:
+            item = self.media_list.currentItem()
+            if item is not None:
+                idx = self.media_list.row(item)
+                if 0 <= idx < len(self.media_library):
+                    return self.media_library[idx].file_path
+        except Exception:
+            pass
+        try:
+            if self.current_media is not None and getattr(self.current_media, 'file_path', None):
+                return self.current_media.file_path
+        except Exception:
+            pass
+        try:
+            sel = getattr(self.timeline, 'selected_clip', None)
+            if sel is not None:
+                return sel.file_path
+        except Exception:
+            pass
+        return None
+
+    def open_retry_scanner(self, file_path=None):
+        path = self._retry_scan_target(file_path)
+        if not path or not os.path.isfile(path):
+            QMessageBox.information(
+                self, 'Find deaths',
+                'Select a clip in the media pool (or on the timeline) first, then press Deaths.')
+            return
+        try:
+            if self.video_widget is not None:
+                self.video_widget.pause()
+        except Exception:
+            pass
+        dlg = RetryReviewDialog(self, path)
+        dlg.exec()
+
+    def apply_retry_cuts(self, file_path, source_ranges):
+        """Cut detected source-time ranges out of every timeline clip of the
+        file, ripple-closing the gaps. One undo snapshot covers the whole job."""
+        def _norm(p):
+            try:
+                return os.path.normcase(os.path.abspath(str(p)))
+            except Exception:
+                return str(p)
+        target = _norm(file_path)
+        clips = [c for c in list(getattr(self.timeline, 'clips', []) or [])
+                 if _norm(getattr(c, 'file_path', '')) == target]
+        if not clips:
+            return 0, 'That file is not on the timeline yet - add it first.'
+        segments = []
+        for c in clips:
+            # Intersect per clip, then merge only inside that clip: merging
+            # across a clip boundary would make the midpoint lookup cut just
+            # one side of a span that straddles two clips of the same file.
+            clip_segments = []
+            for rng in (source_ranges or []):
+                try:
+                    s, e = float(rng['start']), float(rng['end'])
+                except Exception:
+                    try:
+                        s, e = float(rng[0]), float(rng[1])
+                    except Exception:
+                        continue
+                a = max(s, float(c.in_point))
+                b = min(e, float(c.out_point))
+                if b - a < 0.08:
+                    continue
+                clip_segments.append((float(c.start_time) + (a - float(c.in_point)),
+                                      float(c.start_time) + (b - float(c.in_point))))
+            clip_segments.sort()
+            merged_clip = []
+            for s, e in clip_segments:
+                if merged_clip and s <= merged_clip[-1][1] + 0.01:
+                    merged_clip[-1] = (merged_clip[-1][0], max(merged_clip[-1][1], e))
+                else:
+                    merged_clip.append((s, e))
+            for s, e in merged_clip:
+                # Keep the clip this intersection belongs to. Looking the clip
+                # up again by midpoint can return an overlay on another track.
+                segments.append((s, e, c))
+        if not segments:
+            return 0, 'No detected moments overlap the timeline clips.'
+        merged = segments
+        try:
+            self._ai_snapshot()
+        except Exception:
+            pass
+        cuts = 0
+        # Descending order keeps earlier timeline times valid while rippling.
+        for s, e, clip in sorted(merged, key=lambda x: x[0], reverse=True):
+            if clip not in list(getattr(self.timeline, 'clips', []) or []):
+                continue
+            a = max(s, float(clip.start_time))
+            b = min(e, float(clip.get_end_time()))
+            if b - a < 0.05:
+                continue
+            gap = b - a
+            try:
+                res = self._ai_cut_range(clip, a, b)
+            except Exception:
+                res = 'cut failed'
+            if str(res).startswith('cut '):
+                cuts += 1
+        # Ranged FX moved with the timeline; rebuild the preview at the new times.
+        try:
+            self._fx_preview_sig = None
+            self.update_live_preview_filters()
+        except Exception:
+            pass
+        self.timeline.retry_markers = []
+        try:
+            self.timeline.update()
+            self.update_timeline_duration()
+            self.ai_undo_btn.setEnabled(True)
+        except Exception:
+            pass
+        removed = sum(e - s for s, e, _c in merged)
+        msg = 'Removed %d span%s (%.1fs) and closed the gaps.' % (
+            cuts, '' if cuts == 1 else 's', removed)
+        if cuts < len(merged):
+            msg += ' %d span(s) were outside the current clips.' % (len(merged) - cuts)
+        try:
+            self.append_log('💀 Retry cleanup: ' + msg)
+        except Exception:
+            pass
+        self.status_label.setText('Retry cleanup: ' + msg)
+        return cuts, msg
+
+    def _ripple_timeline_cut(self, cut_clip, cut_end, gap):
+        """Remove [cut_end-gap, cut_end) from every dependent timeline item.
+
+        The cut clip's own track is handled by _ai_cut_range. Other video
+        tracks are shifted, never trimmed, so a retry scan on one file cannot
+        cut another file's overlay. Text, music, ranged FX and retry markers
+        are interval-mapped: items after the cut move left, items that span it
+        lose the gap, items entirely inside it are removed. This is what keeps
+        a continuous music bed or caption from drifting after a death cut.
+        """
+        if gap <= 0:
+            return
+        tl = self.timeline
+        cut_start = cut_end - gap
+        eps = 1e-6
+
+        def _map_interval(start, end):
+            if end <= cut_start + eps:
+                return start, end
+            if start >= cut_end - eps:
+                return start - gap, end - gap
+            if start < cut_start and end > cut_end:
+                return start, end - gap
+            if start < cut_start:
+                return start, cut_start
+            if end > cut_end:
+                return cut_start, end - gap
+            return None
+
+        clip_track = getattr(cut_clip, 'track', 0)
+        for c in list(getattr(tl, 'clips', []) or []):
+            try:
+                if c is not cut_clip and getattr(c, 'track', 0) != clip_track \
+                        and float(c.start_time) >= cut_end - eps:
+                    c.start_time = float(c.start_time) - gap
+            except Exception:
+                pass
+
+        for attr in ('text_clips', 'audio_clips'):
+            kept = []
+            for item in list(getattr(tl, attr, []) or []):
+                try:
+                    s = float(item.start_time)
+                    e = s + float(item.duration)
+                    mapped = _map_interval(s, e)
+                    if mapped is None:
+                        continue
+                    item.start_time = mapped[0]
+                    item.duration = max(0.0, mapped[1] - mapped[0])
+                    kept.append(item)
+                except Exception:
+                    kept.append(item)
+            try:
+                setattr(tl, attr, kept)
+            except Exception:
+                pass
+
+        kept_layers = []
+        for layer in (self.fx_layers or []):
+            try:
+                s_raw, e_raw = layer.get('start'), layer.get('end')
+                if s_raw is None and e_raw is None:
+                    kept_layers.append(layer)
+                    continue
+                s = 0.0 if s_raw is None else float(s_raw)
+                e = float('inf') if e_raw is None else float(e_raw)
+                mapped = _map_interval(s, e)
+                if mapped is None:
+                    continue
+                ns, ne = mapped
+                if s_raw is None and ns <= eps:
+                    ns = None
+                if e_raw is None and ne == float('inf'):
+                    ne = None
+                if ns is not None and ne is not None and float(ne) <= float(ns) + 1e-4:
+                    continue
+                layer['start'], layer['end'] = ns, ne
+                kept_layers.append(layer)
+            except Exception:
+                kept_layers.append(layer)
+        self.fx_layers = kept_layers
+
+        try:
+            markers = []
+            for m in (getattr(tl, 'retry_markers', []) or []):
+                try:
+                    mapped = _map_interval(float(m[0]), float(m[1]))
+                    if mapped is not None and mapped[1] > mapped[0] + 1e-4:
+                        markers.append((mapped[0], mapped[1]))
+                except Exception:
+                    markers.append(m)
+            tl.retry_markers = markers
+        except Exception:
+            pass
+        try:
+            tl.video_fx_layers = [dict(l) for l in (self.fx_layers or [])]
+            tl.update()
+        except Exception:
+            pass
+
+    def set_retry_markers(self, ranges, file_path=None):
+        """Show scan candidates on the timeline lanes.
+
+        Candidates are source times; convert them through every clip of the
+        file so a clip that starts later or is trimmed still gets the marker
+        over the right frames. Without a file path (legacy callers) the
+        values are treated as timeline seconds.
+        """
+        def _norm(p):
+            try:
+                return os.path.normcase(os.path.abspath(str(p)))
+            except Exception:
+                return str(p)
+
+        clips = []
+        if file_path:
+            target = _norm(file_path)
+            clips = [c for c in list(getattr(self.timeline, 'clips', []) or [])
+                     if _norm(getattr(c, 'file_path', '')) == target]
+        markers = []
+        for rng in (ranges or []):
+            try:
+                s, e = float(rng['start']), float(rng['end'])
+            except Exception:
+                try:
+                    s, e = float(rng[0]), float(rng[1])
+                except Exception:
+                    continue
+            if clips:
+                for c in clips:
+                    a = max(s, float(c.in_point))
+                    b = min(e, float(c.out_point))
+                    if b - a < 0.02:
+                        continue
+                    markers.append((float(c.start_time) + (a - float(c.in_point)),
+                                    float(c.start_time) + (b - float(c.in_point))))
+            elif not file_path:
+                markers.append((s, e))
+        self.timeline.retry_markers = sorted(markers)
+        try:
+            self.timeline.update()
+        except Exception:
+            pass
+        if file_path and not clips:
+            self.status_label.setText('Add this file to the timeline first to place its markers.')
+            return
+        self.status_label.setText('Marked %d candidate span%s on the timeline.' %
+                                  (len(self.timeline.retry_markers),
+                                   '' if len(self.timeline.retry_markers) == 1 else 's'))
+
     def update_timeline_duration(self):
+        """Refresh the timeline length; never rebuilds the EDL by default.
+
+        R80: rebuilding writes a new EDL and issues a BLOCKING libmpv loadfile
+        (+ audio_add). Running that from a click handler that just changed the
+        clip list is what froze and crashed the app, so this only retires the
+        loaded preview (async stop); the next Play rebuilds it (toggle_play()
+        and activate_timeline_mode() see current_file None).
+
+        This is the ONLY place the timeline length changes, so no clip
+        mutation path can reintroduce a synchronous rebuild.
+        """
         if self.timeline.clips:
             self.timeline_duration = sum(clip.get_trimmed_duration() for clip in self.timeline.clips)
         else:
             self.timeline_duration = 0
-                
-        # Keep EDL synced if we are currently looking at the full timeline
-        if getattr(self, 'is_timeline_mode', False) and getattr(self, '_play_uses_timeline_edl', False):
-            self.load_timeline_sequence(play=False)
+        if hasattr(self, '_schedule_project_change'):
+            self._schedule_project_change()
+
+        try:
+            # The loaded EDL was built from the old clip list: retire it
+            # (async, non-blocking) so Play rebuilds from current clips.
+            if (getattr(self, '_play_uses_timeline_edl', False)
+                    and getattr(getattr(self, 'video_widget', None),
+                                'current_file', None)):
+                self._stop_preview_async()
+        except Exception:
+            pass
         try:
             if getattr(self, 'is_timeline_mode', False) and getattr(self, '_play_uses_timeline_edl', False):
                 if hasattr(self, 'scrub_wave'):
@@ -13653,9 +24358,27 @@ class FastEncodeProApp(QMainWindow):
         output_file, _ = QFileDialog.getSaveFileName(self, "Choose Location & Start Export", f"timeline_export{ext}", f"Media Files (*{ext})")
         if not output_file:
             return
+        # R78b: same bare-filename safety net as direct_export_from_panel.
+        try:
+            output_file = ensure_export_extension(output_file, settings)
+        except Exception:
+            pass
         try:
             self.render_dialog = RenderProgressDialog(self)
-            self.render_dialog.cancel_btn.clicked.connect(self.stop_timeline_export)
+            def _cancel_export_or_fx2():
+                self._fx_prerender_cancelled = True
+                self.stop_timeline_export()
+            self.render_dialog.cancel_btn.clicked.connect(_cancel_export_or_fx2)
+            self.render_dialog.show()
+            QApplication.processEvents()
+            try:
+                self._prerender_gpu_fx_for_export(settings, render_dialog=self.render_dialog)
+            except Exception:
+                pass
+            if getattr(self, '_fx_prerender_cancelled', False):
+                self.render_dialog.close()
+                self.status_label.setText("Export cancelled.")
+                return
             if hasattr(self, 'export_panel') and hasattr(self.export_panel, 'export_btn'):
                 self.export_panel.export_btn.setEnabled(False)
             self.timeline_export_thread = TimelineExportThread(self.timeline, output_file, settings)
@@ -13739,34 +24462,68 @@ class FastEncodeProApp(QMainWindow):
             self.log_text.append("=== Render cancelled by user ===")
 
     def apply_theme(self):
-        # FASTENCODE PRO 2026 EXACT HTML - Glass + Neon + Round (#060609, Inter, 6px scrollbars)
+        # FASTENCODE PRO — Unified obsidian & cyan design system
         self.setStyleSheet("""
             QMainWindow {
-                background: #060609;
+                background: #05060a;
+            }
+            QMainWindow::separator {
+                background: rgba(255,255,255,0.05);
+                width: 3px;
+                height: 3px;
+            }
+            QMainWindow::separator:hover {
+                background: rgba(34,211,238,0.45);
             }
             QWidget {
                 background-color: transparent;
-                color: #e5e5e5;
-                font-family: 'Inter', system-ui, sans-serif;
-                font-size: 10pt;
-                selection-background-color: rgba(125,249,255,0.3);
+                color: #e2e8f0;
+                font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+                font-size: 9.5pt;
+                selection-background-color: rgba(34,211,238,0.28);
             }
             QLabel {
-                color: rgba(255,255,255,0.7);
+                color: rgba(226,232,240,0.78);
+            }
+            QToolTip {
+                background: #0b0d17;
+                color: #e2e8f0;
+                border: 1px solid rgba(34,211,238,0.4);
+                border-radius: 8px;
+                padding: 5px 9px;
+                font-size: 9pt;
+            }
+            QGroupBox {
+                background: rgba(255,255,255,0.025);
+                border: 1px solid rgba(255,255,255,0.07);
+                border-radius: 12px;
+                margin-top: 14px;
+                padding: 14px 10px 10px 10px;
+                font-size: 9px;
+                font-weight: 700;
+                letter-spacing: 1.2px;
+                color: #94a3b8;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                subcontrol-position: top left;
+                left: 12px;
+                padding: 0 5px;
+                color: #22d3ee;
             }
             QScrollBar:vertical {
                 background: transparent;
                 width: 6px;
-                margin: 0px;
+                margin: 2px 0px;
                 border: none;
             }
             QScrollBar::handle:vertical {
-                background: rgba(255,255,255,0.12);
+                background: rgba(148,163,184,0.22);
                 border-radius: 3px;
-                min-height: 20px;
+                min-height: 24px;
             }
             QScrollBar::handle:vertical:hover {
-                background: rgba(255,255,255,0.2);
+                background: rgba(34,211,238,0.55);
             }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
                 height: 0px;
@@ -13774,41 +24531,89 @@ class FastEncodeProApp(QMainWindow):
             QScrollBar:horizontal {
                 background: transparent;
                 height: 6px;
-                margin: 0px;
+                margin: 0px 2px;
                 border: none;
             }
             QScrollBar::handle:horizontal {
-                background: rgba(255,255,255,0.12);
+                background: rgba(148,163,184,0.22);
                 border-radius: 3px;
-                min-width: 20px;
+                min-width: 24px;
             }
             QScrollBar::handle:horizontal:hover {
-                background: rgba(255,255,255,0.2);
+                background: rgba(34,211,238,0.55);
             }
             QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
                 width: 0px;
             }
             QSplitter::handle {
-                background: rgba(255,255,255,0.06);
+                background: rgba(255,255,255,0.05);
             }
             QSplitter::handle:hover {
-                background: rgba(125,249,255,0.3);
+                background: rgba(34,211,238,0.4);
             }
             QDockWidget {
-                background: #0f0f14;
-                border: 1px solid rgba(255,255,255,0.06);
-                border-radius: 16px;
-                titlebar-close-icon: url(none);
-                titlebar-normal-icon: url(none);
+                background: #0b0c13;
+                border: 1px solid rgba(255,255,255,0.07);
+                border-radius: 12px;
             }
             QDockWidget::title {
-                background: #0f0f14;
-                padding: 10px 12px;
-                text-align: left;
-                color: rgba(255,255,255,0.6);
-                font-size: 10px;
-                letter-spacing: 1.2px;
+                background: #090a10;
+                padding: 6px 10px;
+                color: #94a3b8;
+                font-size: 9.5px;
+                letter-spacing: 1.5px;
+                font-weight: 700;
+            }
+            QTabWidget::pane {
+                border: 1px solid rgba(255,255,255,0.06);
+                border-radius: 10px;
+                background: rgba(11,12,19,0.75);
+            }
+            QTabBar::tab {
+                background: transparent;
+                color: #64748b;
+                padding: 7px 14px;
+                border: none;
+                border-bottom: 2px solid transparent;
+                font-size: 9pt;
                 font-weight: 600;
+            }
+            QTabBar::tab:hover {
+                color: #e2e8f0;
+            }
+            QTabBar::tab:selected {
+                color: #22d3ee;
+                border-bottom: 2px solid #22d3ee;
+            }
+            QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+                background: #0e1019;
+                border: 1px solid rgba(255,255,255,0.10);
+                border-radius: 8px;
+                padding: 5px 8px;
+                color: #f1f5f9;
+            }
+            QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
+                border: 1px solid rgba(34,211,238,0.55);
+            }
+            QSlider::groove:horizontal {
+                height: 4px;
+                background: #1e293b;
+                border-radius: 2px;
+            }
+            QSlider::sub-page:horizontal {
+                background: #22d3ee;
+                border-radius: 2px;
+            }
+            QSlider::handle:horizontal {
+                background: #ffffff;
+                border: 2px solid #22d3ee;
+                width: 12px;
+                height: 12px;
+                margin: -5px 0;
+                border-radius: 7px;
+            }
+            QSlider::handle:horizontal:hover {
+                background: #22d3ee;
             }
         """)
 
@@ -14161,6 +24966,8 @@ class FastEncodeProApp(QMainWindow):
             settings['gamma_x'], settings['gamma_y'] = 0, 0
             settings['gain_x'], settings['gain_y'] = 0, 0
 
+        # R81: layered FX travel with the project/export settings
+        settings['video_fx_layers'] = [dict(l) for l in (getattr(self, 'fx_layers', []) or []) if isinstance(l, dict)]
         settings['has_optional_filters'] = has_optional_video_filters(settings)
         overrides = self.app_settings.value('export_settings_override', {})
         if overrides and isinstance(overrides, dict):
@@ -14249,8 +25056,12 @@ class FastEncodeProApp(QMainWindow):
         pass
 
     def save_project(self):
+        # The app is a video editor: a project needs at least one video clip
+        # to reload/preview/export correctly. Music alone is not enough.
         if not self.timeline.clips:
-            QMessageBox.information(self, "Info", "Timeline is empty")
+            QMessageBox.information(
+                self, "Info",
+                "Add at least one video clip before saving a project.")
             return
 
         file_path, _ = QFileDialog.getSaveFileName(self, "Save Project", "project.fep", "FastEncode Projects (*.fep)")
@@ -14260,15 +25071,195 @@ class FastEncodeProApp(QMainWindow):
         project_data = {
             "version": __version__,
             "clips": [clip.to_dict() for clip in self.timeline.clips],
+            "audio": [a.to_dict() for a in (self.timeline.audio_clips or [])],
             "settings": self.get_settings()
         }
 
         try:
-            with open(file_path, 'w') as f:
+            tmp_path = file_path + '.tmp'
+            with open(tmp_path, 'w', encoding='utf-8') as f:
                 json.dump(project_data, f, indent=4)
+            os.replace(tmp_path, file_path)
+            self.current_project_path = file_path
+            if hasattr(self, 'sub_label'):
+                self.sub_label.setText(f"{Path(file_path).name} • saved {time.strftime('%H:%M:%S')}")
+            self._commit_undo_snapshot()
             self.status_label.setText(f"Project saved: {Path(file_path).name}")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to save project: {e}")
+
+    def _capture_project_snapshot(self):
+        tl = self.timeline
+        snap = {
+            'clips': [c.to_dict() for c in (tl.clips or [])],
+            'text': [
+                {
+                    'text': t.text, 'start': t.start_time, 'duration': t.duration,
+                    'color': getattr(t, 'font_color', 'white'),
+                    'size': getattr(t, 'font_size', 48),
+                    'x': getattr(t, 'x', '(w-text_w)/2'),
+                    'y': getattr(t, 'y', '(h-text_h)-50'),
+                } for t in (getattr(tl, 'text_clips', []) or [])
+            ],
+            'audio': [a.to_dict() for a in (getattr(tl, 'audio_clips', []) or [])],
+            'retry': [list(m) for m in (getattr(tl, 'retry_markers', []) or [])],
+            'fx': [dict(x) for x in (getattr(self, 'fx_layers', []) or []) if isinstance(x, dict)],
+            'settings': {
+                'color_brightness_slider': self.color_brightness_slider.value() if hasattr(self, 'color_brightness_slider') else 0,
+                'color_contrast_slider': self.color_contrast_slider.value() if hasattr(self, 'color_contrast_slider') else 0,
+                'color_saturation_slider': self.color_saturation_slider.value() if hasattr(self, 'color_saturation_slider') else 0,
+                'color_gamma_slider': self.color_gamma_slider.value() if hasattr(self, 'color_gamma_slider') else 0,
+                'denoise_combo': self.denoise_combo.currentText() if hasattr(self, 'denoise_combo') else 'Off',
+                'deflicker_combo': self.deflicker_combo.currentText() if hasattr(self, 'deflicker_combo') else 'Off',
+                'exposure_combo': self.exposure_combo.currentText() if hasattr(self, 'exposure_combo') else 'Off',
+                'temporal_combo': self.temporal_combo.currentText() if hasattr(self, 'temporal_combo') else 'Off',
+                'sharpness_combo': self.sharpness_combo.currentText() if hasattr(self, 'sharpness_combo') else 'Off',
+                'bw': bool(self.app_settings.value('color_bw_mode', False, type=bool)) if hasattr(self, 'app_settings') else False,
+            },
+        }
+        return snap
+
+    def _apply_project_snapshot(self, snap):
+        if not isinstance(snap, dict):
+            return False
+        self._restoring_history = True
+        try:
+            tl = self.timeline
+            new_clips = []
+            for d in snap.get('clips', []):
+                try:
+                    new_clips.append(TimelineClip.from_dict(d))
+                except Exception:
+                    pass
+            tl.clips = new_clips
+            tl.selected_clip = new_clips[0] if new_clips else None
+            tl.text_clips = []
+            for t in snap.get('text', []):
+                try:
+                    tc = TextClip(t['text'], t['start'], t['duration'])
+                    tc.font_color = t.get('color', 'white')
+                    tc.font_size = t.get('size', 48)
+                    tc.x = t.get('x', '(w-text_w)/2')
+                    tc.y = t.get('y', '(h-text_h)-50')
+                    tl.text_clips.append(tc)
+                except Exception:
+                    pass
+            tl.audio_clips = []
+            for a in snap.get('audio', []):
+                try:
+                    tl.audio_clips.append(AudioClip.from_dict(a))
+                except Exception:
+                    pass
+            tl.retry_markers = [tuple(m) for m in (snap.get('retry', []) or [])]
+            self.fx_layers = [x for x in (fx_normalize_layer(v) for v in snap.get('fx', [])) if x]
+            tl.video_fx_layers = [dict(x) for x in self.fx_layers]
+            self._fx_preview_sig = None
+            s = snap.get('settings', {})
+            for attr in ('color_brightness_slider', 'color_contrast_slider',
+                         'color_saturation_slider', 'color_gamma_slider'):
+                w = getattr(self, attr, None)
+                if w is not None:
+                    w.blockSignals(True)
+                    w.setValue(int(s.get(attr, 0)))
+                    w.blockSignals(False)
+            for attr in ('denoise_combo', 'deflicker_combo', 'exposure_combo',
+                         'temporal_combo', 'sharpness_combo'):
+                w = getattr(self, attr, None)
+                if w is not None:
+                    w.blockSignals(True)
+                    w.setCurrentText(s.get(attr, 'Off'))
+                    w.blockSignals(False)
+            if hasattr(self, 'app_settings'):
+                self.app_settings.setValue('color_bw_mode', bool(s.get('bw', False)))
+            self.update_live_preview_filters()
+            tl.update()
+            self.update_timeline_duration()
+            return True
+        except Exception:
+            return False
+        finally:
+            self._restoring_history = False
+
+    def _update_undo_redo_buttons(self):
+        if hasattr(self, 'undo_btn'):
+            self.undo_btn.setEnabled(len(getattr(self, '_undo_history', [])) > 1)
+        if hasattr(self, 'redo_btn'):
+            self.redo_btn.setEnabled(len(getattr(self, '_redo_history', [])) > 0)
+
+    def _commit_undo_snapshot(self):
+        if getattr(self, '_restoring_history', False):
+            return
+        try:
+            snap = self._capture_project_snapshot()
+            sig = json.dumps(snap, sort_keys=True)
+        except Exception:
+            return
+        if self._undo_history and self._undo_history[-1][0] == sig:
+            return
+        self._undo_history.append((sig, snap))
+        if len(self._undo_history) > 50:
+            self._undo_history.pop(0)
+        self._redo_history.clear()
+        self._update_undo_redo_buttons()
+
+    def _reset_undo_history(self):
+        self._undo_history = []
+        self._redo_history = []
+        self._commit_undo_snapshot()
+        self._update_undo_redo_buttons()
+
+    def _schedule_project_change(self):
+        if getattr(self, '_restoring_history', False):
+            return
+        if getattr(self, '_undo_snap_timer', None) is not None:
+            self._undo_snap_timer.start()
+        if getattr(self, '_live_autosave_timer', None) is not None:
+            self._live_autosave_timer.start()
+
+    def _perform_live_autosave(self):
+        try:
+            if not getattr(self, 'timeline', None) or not self.timeline.clips:
+                return
+            target = self.current_project_path or self._autosave_fallback_path
+            os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+            project_data = {
+                'version': __version__,
+                'clips': [clip.to_dict() for clip in self.timeline.clips],
+                'audio': [a.to_dict() for a in (self.timeline.audio_clips or [])],
+                'settings': self.get_settings(),
+            }
+            tmp_path = target + '.tmp'
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(project_data, f, indent=4)
+            os.replace(tmp_path, target)
+            if hasattr(self, 'sub_label'):
+                self.sub_label.setText(f"{Path(target).name} • autosaved {time.strftime('%H:%M:%S')}")
+        except Exception:
+            pass
+
+    def undo_project_action(self):
+        if getattr(self, '_undo_snap_timer', None) is not None and self._undo_snap_timer.isActive():
+            self._undo_snap_timer.stop()
+            self._commit_undo_snapshot()
+        if len(getattr(self, '_undo_history', [])) <= 1:
+            return
+        cur = self._undo_history.pop()
+        self._redo_history.append(cur)
+        prev_sig, prev_snap = self._undo_history[-1]
+        if self._apply_project_snapshot(prev_snap):
+            self._perform_live_autosave()
+            self.status_label.setText('Undid last change.')
+        self._update_undo_redo_buttons()
+
+    def redo_project_action(self):
+        if not getattr(self, '_redo_history', []):
+            return
+        nxt_sig, nxt_snap = self._redo_history.pop()
+        self._undo_history.append((nxt_sig, nxt_snap))
+        if self._apply_project_snapshot(nxt_snap):
+            self._perform_live_autosave()
+            self.status_label.setText('Redid change.')
+        self._update_undo_redo_buttons()
 
     def show_project_defaults_dialog(self):
         """First-run dialog: set default timeline resolution and FPS.
@@ -14293,8 +25284,8 @@ class FastEncodeProApp(QMainWindow):
             res_combo.setCurrentIndex(0)
             res_combo.setStyleSheet("background: #1a1a1f; color: white; padding: 6px; border-radius: 6px;")
             fps_combo = QComboBox()
-            fps_combo.addItems(["23.976","24","25","29.97","30","50","59.94","60","120"])
-            fps_combo.setCurrentIndex(7)  # 60
+            fps_combo.addItems(["Source Match","23.976","24","25","29.97","30","50","59.94","60","120"])
+            fps_combo.setCurrentIndex(8)  # 60
             fps_combo.setStyleSheet("background: #1a1a1f; color: white; padding: 6px; border-radius: 6px;")
             form.addRow("Default Resolution:", res_combo)
             form.addRow("Default Frame Rate:", fps_combo)
@@ -14305,7 +25296,7 @@ class FastEncodeProApp(QMainWindow):
             btn.rejected.connect(dlg.reject)
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 res_text = res_combo.currentText()
-                fps_val = float(fps_combo.currentText())
+                fps_val = 0.0 if fps_combo.currentText() == "Source Match" else float(fps_combo.currentText())
                 # Save to QSettings
                 self.app_settings.setValue("project_res", res_text)
                 self.app_settings.setValue("project_fps", fps_val)
@@ -14319,8 +25310,8 @@ class FastEncodeProApp(QMainWindow):
                         # FPS
                         if hasattr(self.export_panel, 'fps_combo'):
                             # Map fps value to combo index
-                            fps_map = {"23.976":0, "24":1, "25":2, "29.97":3, "30":4, "50":5, "59.94":6, "60":7, "120":8}
-                            idx = fps_map.get(fps_combo.currentText(), 7)
+                            fps_map = {"Source Match":0, "23.976":1, "24":2, "25":3, "29.97":4, "30":5, "50":6, "59.94":7, "60":8, "120":9}
+                            idx = fps_map.get(fps_combo.currentText(), 8)
                             if idx < self.export_panel.fps_combo.count():
                                 self.export_panel.fps_combo.setCurrentIndex(idx)
                     # Also store for timeline
@@ -14338,7 +25329,7 @@ class FastEncodeProApp(QMainWindow):
         if not hasattr(self, 'timeline') or not self.timeline.clips:
             print("auto_apply: no clips")
             return
-        first_clip = self.timeline.clips[0]
+        first_clip = primary_source_clip(self.timeline.clips) or self.timeline.clips[0]
         if not os.path.exists(first_clip.file_path):
             print(f"auto_apply: file missing {first_clip.file_path}")
             return
@@ -14351,6 +25342,11 @@ class FastEncodeProApp(QMainWindow):
             pix_fmt = (stream.get('pix_fmt') or '').lower()
             w = int(stream.get('width', 0) or 0)
             h = int(stream.get('height', 0) or 0)
+            _display = frame_size_after_geometry(
+                first_clip.file_path, getattr(first_clip, 'crop', None),
+                getattr(first_clip, 'rotation', 0))
+            if _display:
+                w, h = _display
             avg = stream.get('avg_frame_rate','0/1')
             codec = stream.get('codec_name','unknown')
             
@@ -14395,14 +25391,9 @@ class FastEncodeProApp(QMainWindow):
                 if fps < 1 or fps > 240:
                     fps = 60.0 if not fps else fps
 
-                # Find closest fps in combo
-                fps_options = [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0, 120.0]
-                closest_idx = min(range(len(fps_options)), key=lambda i: abs(fps_options[i]-fps))
-                
                 if hasattr(self, 'export_panel') and hasattr(self.export_panel, 'fps_combo'):
-                    if closest_idx < self.export_panel.fps_combo.count():
-                        self.export_panel.fps_combo.setCurrentIndex(closest_idx)
-                        print(f"  → FPS: {fps:.3f} -> {fps_options[closest_idx]} (combo {closest_idx})")
+                    self.export_panel.fps_combo.setCurrentIndex(0)
+                    print(f"  → FPS: Source Match {fps:.4f} ({avg}) (combo 0)")
                 
                 # Store for rendering engine
                 self._auto_source_fps = fps
@@ -14425,6 +25416,12 @@ class FastEncodeProApp(QMainWindow):
             with open(file_path, 'r') as f:
                 project_data = json.load(f)
 
+            if not project_data.get("clips"):
+                self._stop_preview_async()
+            if getattr(self, 'video_widget', None) is not None:
+                self.video_widget._applied_video_filter = None
+                self.video_widget._pending_video_filter = None
+                self.video_widget._pending_audio_filter = None
             self.timeline.clear_timeline()
             # FIX: Also clear and rebuild media pool (media_library) so clips show up after loading
             self.media_list.clear()
@@ -14462,13 +25459,112 @@ class FastEncodeProApp(QMainWindow):
                 if getattr(self, 'auto_proxy_enabled', True):
                     self.proxy_manager.add_job(clip.file_path)
 
+            # Music/voiceover clips live on a separate audio lane; they are
+            # saved with the project so a music bed does not vanish on reload.
+            self._project_audio_missing = 0
+            try:
+                self.timeline.audio_clips = []
+                _missing_audio = []
+                for a in (project_data.get('audio', []) or []):
+                    try:
+                        ap = a.get('path', '')
+                        if ap and os.path.exists(ap):
+                            self.timeline.audio_clips.append(AudioClip.from_dict(a))
+                        elif ap:
+                            _missing_audio.append(a)
+                    except Exception:
+                        pass
+                if _missing_audio:
+                    _names = ', '.join(Path(a.get('path', '?')).name
+                                       for a in _missing_audio[:4])
+                    if len(_missing_audio) > 4:
+                        _names += f" (+{len(_missing_audio) - 4} more)"
+                    _reply = QMessageBox.question(
+                        self, "Missing Music",
+                        f"This project uses audio that could not be found:\n"
+                        f"{_names}\n\nWould you like to locate the files?",
+                        QMessageBox.StandardButton.Yes
+                        | QMessageBox.StandardButton.No)
+                    _relinked = 0
+                    if _reply == QMessageBox.StandardButton.Yes:
+                        for a in _missing_audio:
+                            _old = a.get('path', '')
+                            _new, _ = QFileDialog.getOpenFileName(
+                                self, f"Locate {Path(_old).name}", "",
+                                "Audio (*.mp3 *.wav *.m4a *.aac *.ogg *.flac *.opus);;All (*.*)")
+                            if _new and os.path.exists(_new):
+                                _fixed = AudioClip.from_dict(a)
+                                _fixed.file_path = _new
+                                self.timeline.audio_clips.append(_fixed)
+                                _relinked += 1
+                    _lost = len(_missing_audio) - _relinked
+                    self._project_audio_missing = int(_lost)
+                    if _lost:
+                        try:
+                            self.status_label.setText(
+                                f"Project loaded, but {_lost} audio file"
+                                f"{'s were' if _lost != 1 else ' was'} not found.")
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            try:
+                _trimmed = self.timeline.trim_audio_to_video_end()
+                if _trimmed:
+                    self.status_label.setText(f"Auto-trimmed {_trimmed} audio track(s) to match video end.")
+            except Exception:
+                pass
             self.update_timeline_duration()
+            self.rebuild_audio_mixer()
+            # R81: restore the project's layered FX stack
+            try:
+                _proj_settings = project_data.get('settings') or {}
+                _fxs = _proj_settings.get('video_fx_layers') or []
+                self.fx_layers = [x for x in (fx_normalize_layer(v) for v in _fxs if isinstance(v, dict)) if x]
+                self.timeline.video_fx_layers = [dict(x) for x in self.fx_layers]
+                self._fx_preview_sig = None
+                for _sattr, _skey in (('color_brightness_slider', 'color_brightness'),
+                                      ('color_contrast_slider', 'color_contrast'),
+                                      ('color_saturation_slider', 'color_saturation'),
+                                      ('color_gamma_slider', 'color_gamma')):
+                    _sw = getattr(self, _sattr, None)
+                    if _sw is not None and _skey in _proj_settings:
+                        _sw.blockSignals(True)
+                        _sw.setValue(int(_proj_settings.get(_skey, 0) or 0))
+                        _sw.blockSignals(False)
+                for _cattr, _ckey in (('denoise_combo', 'denoise_level'),
+                                      ('deflicker_combo', 'deflicker_level'),
+                                      ('exposure_combo', 'exposure_level'),
+                                      ('temporal_combo', 'temporal_level'),
+                                      ('sharpness_combo', 'sharpness_level')):
+                    _cw = getattr(self, _cattr, None)
+                    if _cw is not None and _ckey in _proj_settings:
+                        _cw.blockSignals(True)
+                        _cw.setCurrentIndex(int(_proj_settings.get(_ckey, 0) or 0))
+                        _cw.blockSignals(False)
+                if 'color_bw_mode' in _proj_settings and hasattr(self, 'app_settings'):
+                    self.app_settings.setValue('color_bw_mode', bool(_proj_settings.get('color_bw_mode', False)))
+                if not self.timeline.clips:
+                    self.update_live_preview_filters()
+            except Exception:
+                pass
             # Auto-apply source settings for resolution / bit depth / fps
             self.auto_apply_source_to_export_settings()
             # FIX: Auto-activate timeline mode so empty-space click and Play work immediately
             if self.timeline.clips:
-                self.activate_timeline_mode()
-            self.status_label.setText(f"Project loaded: {Path(file_path).name}")
+                # The old project's .edl may still be mpv's current file;
+                # force a brand-new EDL for this project.
+                self.activate_timeline_mode(force_reload=True)
+            _load_status = f"Project loaded: {Path(file_path).name}"
+            _missing_count = int(getattr(self, '_project_audio_missing', 0) or 0)
+            if _missing_count:
+                _load_status += (f" • {_missing_count} audio file"
+                                 f"{'s were' if _missing_count != 1 else ' was'} not found.")
+            self.current_project_path = file_path
+            if hasattr(self, 'sub_label'):
+                self.sub_label.setText(f"{Path(file_path).name} • loaded")
+            self._reset_undo_history()
+            self.status_label.setText(_load_status)
 
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load project: {e}")
@@ -14500,9 +25596,194 @@ class FastEncodeProApp(QMainWindow):
                                                       getattr(gclip, 'rotation', 0)))
             except Exception:
                 pass
-        filters.extend(build_video_filters_from_settings(settings))
-        filter_str = "lavfi=[" + ",".join(filters) + "]" if filters else ""
-        self.video_widget.set_video_filter(filter_str)
+            _lr = getattr(gclip, 'layout_rect', None)
+            if _lr and len(_lr) >= 4 and not getattr(self, '_layout_mode', False):
+                try:
+                    _nx, _ny, _nw, _nh = [max(0.05, min(1.0, float(v))) for v in _lr[:4]]
+                    _nx = max(0.0, min(1.0 - _nw, float(_lr[0])))
+                    _ny = max(0.0, min(1.0 - _nh, float(_lr[1])))
+                    filters.append(
+                        f"scale=trunc(iw*{_nw:.4f}/2)*2:trunc(ih*{_nh:.4f}/2)*2:force_original_aspect_ratio=decrease,"
+                        f"pad=iw/{_nw:.4f}:ih/{_nh:.4f}:(ow*{_nx:.4f}):(oh*{_ny:.4f}):color=black"
+                    )
+                except Exception:
+                    pass
+        filters.extend(build_video_filters_from_settings(settings, for_preview=True))
+        # R81: layered FX that are active at the current timeline position.
+        # Sparkle keeps its CPU particle graph (preview/export parity).
+        # Shooting uses the GPU overlay when available; the other effects use
+        # the cheap single chain. Export always uses the full graph.
+        try:
+            _fx_t = self._fx_preview_time()
+        except Exception:
+            _fx_t = None
+        # Shooting Stars renders on the GPU over mpv's frame. Sparkle stays
+        # on its original CPU sprite graph so preview and export match. Only
+        # fall back to CPU for shooting when this context cannot host the pass.
+        _gpu_disp = self._fx_gpu_display()
+        _gpu_on = False
+        if _gpu_disp is not None:
+            try:
+                _gpu_on = bool(_gpu_disp.fx_gpu_available())
+            except Exception:
+                _gpu_on = False
+            if getattr(self, '_crop_mode', False):
+                _gpu_on = False
+            try:
+                _gpu_disp.set_fx_gl_fail_callback(self._fx_gpu_failed)
+            except Exception:
+                pass
+        _graph_layers = getattr(self, 'fx_layers', [])
+        if _gpu_on:
+            try:
+                _gpu_disp.set_fx_gl_state(self._fx_gpu_states(_fx_t))
+            except Exception:
+                _gpu_on = False
+            if _gpu_on:
+                _graph_layers = [
+                    l for l in _graph_layers
+                    if not (isinstance(l, dict)
+                            and l.get('preset') in ('sparkle', 'shooting'))]
+        elif _gpu_disp is not None:
+            try:
+                _gpu_disp.set_fx_gl_state([])
+            except Exception:
+                pass
+        self._fx_gpu_was_on = bool(_gpu_on)
+        if hasattr(self, '_schedule_project_change'):
+            self._schedule_project_change()
+        try:
+            _fx_active = any(
+                isinstance(l, dict) and fx_layer_active(l, _fx_t)
+                for l in _graph_layers)
+        except Exception:
+            _fx_active = False
+        _fx_size_ok = True
+        if _fx_active:
+            try:
+                _fx_w, _fx_h = self._fx_preview_size(gclip)
+                _fx_size_ok = bool(_fx_w > 1 and _fx_h > 1)
+            except Exception:
+                _fx_size_ok = False
+        else:
+            _fx_w = _fx_h = 0
+        fx_graph = ''
+        _fx_faces = {}
+        try:
+            _fx_faces = self._fx_face_tracks_for_preview(_graph_layers)
+        except Exception:
+            _fx_faces = {}
+        try:
+            if _fx_size_ok and not getattr(self, '_crop_mode', False):
+                # 0.35s buckets: the phase stays continuous for the eye,
+                # while identical rebuilds inside a bucket are skipped
+                # instead of restarting libmpv's whole filter chain.
+                _fx_phase = max(0.0, time.monotonic() - _FX_PREVIEW_T0)
+                _fx_phase = round(_fx_phase / 0.35) * 0.35
+                fx_graph = build_video_fx_preview_graph(
+                    _graph_layers, _fx_t,
+                    width=_fx_w, height=_fx_h, face_tracks=_fx_faces,
+                    time_offset=_fx_phase)
+        except Exception:
+            fx_graph = ''
+        if fx_graph:
+            _base = ",".join(filters) if filters else "null"
+            filter_str = "lavfi=[" + _base + "[fxin];" + fx_graph + "]"
+        else:
+            try:
+                if _fx_size_ok and not getattr(self, '_crop_mode', False):
+                    filters.extend(build_video_fx_preview_chain(
+                        _graph_layers, _fx_t, _fx_w, _fx_h))
+            except Exception:
+                pass
+            filter_str = "lavfi=[" + ",".join(filters) + ",format=yuv420p]" if filters else ""
+        _vf_ok = self.video_widget.set_video_filter(filter_str)
+        if fx_graph and _vf_ok is False:
+            # mpv rejected the complex graph (older libavfilter/no scale2ref):
+            # keep a usable preview with the cheap single-chain approximation.
+            try:
+                _fallback = list(filters)
+                if _fx_size_ok and not getattr(self, '_crop_mode', False):
+                    _fallback.extend(build_video_fx_preview_chain(
+                        _graph_layers, _fx_t, _fx_w, _fx_h))
+                _fb = "lavfi=[" + ",".join(_fallback) + ",format=yuv420p]" if _fallback else ""
+                self.video_widget.set_video_filter(_fb)
+            except Exception:
+                pass
+
+    def _fx_preview_size(self, gclip=None):
+        """Frame size the preview filter graph will see, after crop/rotation.
+
+        Generated stars/gradients are built at this aspect so portrait and
+        square video do not get stretched into vertical dashes. Return (0, 0)
+        when the real size is not known yet; the caller defers the FX graph
+        until mpv's file-loaded signal instead of guessing 1280x720.
+        """
+        try:
+            crop = getattr(gclip, 'crop', None)
+            rot = abs(float(getattr(gclip, 'rotation', 0) or 0)) % 180.0
+            src = ''
+            try:
+                wf = getattr(getattr(self, 'video_widget', None),
+                             'current_file', '') or ''
+                if wf and os.path.exists(wf) and not wf.lower().endswith('.edl'):
+                    src = wf
+            except Exception:
+                src = ''
+            if not src:
+                src = getattr(gclip, 'file_path', '') or ''
+                try:
+                    src = self.proxy_manager.get_proxy(src)
+                except Exception:
+                    pass
+            key = (src, crop, rot)
+            cache = getattr(self, '_fx_preview_size_cache', None)
+            if cache is None:
+                cache = {}
+                self._fx_preview_size_cache = cache
+            # An EDL has no source path of its own; its size comes from the
+            # live mpv frame and must not be frozen as a guess.
+            if src and key in cache:
+                return cache[key]
+            _vw = getattr(self, 'video_widget', None)
+            sz = probe_display_size(src) if src else None
+            if not sz and src:
+                sz = probe_video_size(src)
+            if not sz and _vw is not None:
+                # Only a validated loaded frame is acceptable here. Never
+                # fall through to video_out_size()/video_params_size(): those
+                # can expose mpv's 960x540 or coded 720x404 placeholder.
+                try:
+                    sz = _vw.video_display_size()
+                except Exception:
+                    sz = None
+            if sz:
+                try:
+                    w, h = int(sz[0]), int(sz[1])
+                except Exception:
+                    w = h = 0
+            else:
+                w = h = 0
+            if gclip is not None:
+                if crop and len(crop) >= 4:
+                    try:
+                        cw, ch = int(crop[2]), int(crop[3])
+                        if cw > 0 and ch > 0:
+                            w, h = cw, ch
+                    except Exception:
+                        pass
+                if 45.0 <= rot <= 135.0:
+                    w, h = h, w
+            if w <= 0 or h <= 0:
+                return 0, 0
+            w, h = max(16, w), max(16, h)
+            # A pathless EDL frame grows/shrinks with the timeline content;
+            # only cache a size that came from a real source file.
+            if src:
+                cache[key] = (w, h)
+            return w, h
+        except Exception:
+            return 0, 0
 
     def _geometry_clip_for_preview(self):
         """Which clip's crop/rotation applies to the current preview."""
@@ -14581,6 +25862,2916 @@ class FastEncodeProApp(QMainWindow):
                 getattr(self, c).setCurrentIndex(0)
         self.update_live_preview_filters()
         self.status_label.setText("All Filters Reset.")
+
+
+# =============================================================================
+# R81 dialogs / background workers
+# =============================================================================
+
+class FXFaceScanThread(QThread):
+    """Scan a source for faces without freezing the editor."""
+
+    progress = pyqtSignal(str)
+
+    def __init__(self, jobs, parent=None):
+        super().__init__(parent)
+        self.jobs = [(k, tuple(j)) for k, j in (jobs or [])]
+
+    def run(self):
+        owner = self.parent()
+        for key, job in self.jobs:
+            try:
+                _segs, status = fx_face_track(*job)
+                self.progress.emit('Face protection: %s' % status)
+            except Exception as exc:
+                self.progress.emit('Face protection failed: %s' % exc)
+            finally:
+                # Retire the request or the finished scan looks like a new one
+                # and the completion rebuild queues it forever.
+                pending = getattr(owner, '_fx_face_jobs', None)
+                if isinstance(pending, dict):
+                    pending.pop(key, None)
+        self.progress.emit('')
+
+
+class IntroRenderThread(QThread):
+    done = pyqtSignal(str, float)
+    failed = pyqtSignal(str)
+
+    def __init__(self, spec, dest_path, parent=None):
+        super().__init__(parent)
+        self.spec = dict(spec or {})
+        self.dest_path = dest_path
+
+    def run(self):
+        try:
+            ok, msg = render_intro_video(self.spec, self.dest_path)
+            if not ok:
+                self.failed.emit(str(msg))
+                return
+            dur = 0.0
+            try:
+                dur = float(self.spec.get('duration', 0) or 0)
+            except Exception:
+                dur = 0.0
+            if dur <= 0:
+                dur = probe_duration_seconds(self.dest_path)
+            self.done.emit(self.dest_path, max(0.5, dur))
+        except Exception as exc:
+            self.failed.emit('Intro render crashed: %s' % exc)
+
+
+class IntroPreviewCanvas(QWidget):
+    """Real-time QPainter preview of the Intro Studio composition with interactive FX crop drag/resize."""
+    fxAreaChanged = pyqtSignal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(420, 260)
+        self.setMouseTracking(True)
+        self._spec = {}
+        self._t = 1.2
+        self._aspect = 16.0 / 9.0
+        self._bg_pixmap = None
+        self._bg_path = ''
+        self._logo_pixmap = None
+        self._logo_path = ''
+        self._font_families = {}
+        self._fx_edit_mode = False
+        self._fx_drag_mode = None
+        self._fx_drag_start = None
+        self._fx_drag_orig = None
+        self._canvas_rect = QRectF()
+
+    def set_fx_edit_mode(self, enabled):
+        self._fx_edit_mode = bool(enabled)
+        self.setCursor(Qt.CursorShape.CrossCursor if self._fx_edit_mode else Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def _current_norm_fx_rect(self):
+        raw = self._spec.get('fx_area_rect')
+        if isinstance(raw, (list, tuple)) and len(raw) == 4:
+            try:
+                return [max(0.0, min(0.95, float(raw[0]))),
+                        max(0.0, min(0.95, float(raw[1]))),
+                        max(0.05, min(1.0, float(raw[2]))),
+                        max(0.05, min(1.0, float(raw[3])))]
+            except Exception:
+                pass
+        return [0.05, 0.05, 0.90, 0.90]
+
+    def _pixel_fx_rect(self):
+        c = self._canvas_rect
+        if c.width() <= 0 or c.height() <= 0:
+            return QRectF()
+        nx, ny, nw, nh = self._current_norm_fx_rect()
+        return QRectF(c.x() + nx * c.width(), c.y() + ny * c.height(), nw * c.width(), nh * c.height())
+
+    def mousePressEvent(self, event):
+        if self._fx_edit_mode and event.button() == Qt.MouseButton.LeftButton and self._canvas_rect.width() > 10:
+            pos = event.position()
+            fr = self._pixel_fx_rect()
+            tol = 12.0
+            corners = {
+                'tl': fr.topLeft(), 'tr': fr.topRight(),
+                'bl': fr.bottomLeft(), 'br': fr.bottomRight(),
+            }
+            hit = None
+            for k, pt in corners.items():
+                if abs(pos.x() - pt.x()) <= tol and abs(pos.y() - pt.y()) <= tol:
+                    hit = k
+                    break
+            if hit is None and fr.contains(pos):
+                hit = 'move'
+            if hit:
+                self._fx_drag_mode = hit
+                self._fx_drag_start = pos
+                self._fx_drag_orig = self._current_norm_fx_rect()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._fx_edit_mode and self._fx_drag_mode and self._fx_drag_start is not None and self._canvas_rect.width() > 10:
+            pos = event.position()
+            dx = (pos.x() - self._fx_drag_start.x()) / self._canvas_rect.width()
+            dy = (pos.y() - self._fx_drag_start.y()) / self._canvas_rect.height()
+            x, y, w, h = self._fx_drag_orig
+            if self._fx_drag_mode == 'move':
+                x = max(0.0, min(1.0 - w, x + dx))
+                y = max(0.0, min(1.0 - h, y + dy))
+            elif self._fx_drag_mode == 'br':
+                w = max(0.08, min(1.0 - x, w + dx))
+                h = max(0.08, min(1.0 - y, h + dy))
+            elif self._fx_drag_mode == 'tr':
+                ny = max(0.0, min(y + h - 0.08, y + dy))
+                h = (y + h) - ny
+                y = ny
+                w = max(0.08, min(1.0 - x, w + dx))
+            elif self._fx_drag_mode == 'bl':
+                nx = max(0.0, min(x + w - 0.08, x + dx))
+                w = (x + w) - nx
+                x = nx
+                h = max(0.08, min(1.0 - y, h + dy))
+            elif self._fx_drag_mode == 'tl':
+                nx = max(0.0, min(x + w - 0.08, x + dx))
+                ny = max(0.0, min(y + h - 0.08, y + dy))
+                w = (x + w) - nx
+                h = (y + h) - ny
+                x, y = nx, ny
+            new_rect = [round(x, 4), round(y, 4), round(w, 4), round(h, 4)]
+            self._spec['fx_area_rect'] = new_rect
+            self.fxAreaChanged.emit(new_rect)
+            self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._fx_drag_mode:
+            self._fx_drag_mode = None
+            self._fx_drag_start = None
+            self._fx_drag_orig = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def set_aspect(self, w, h):
+        if w > 0 and h > 0:
+            self._aspect = max(0.35, min(3.2, float(w) / float(h)))
+            self.update()
+
+    def set_time(self, t):
+        self._t = max(0.0, float(t or 0.0))
+        self.update()
+
+    def set_spec(self, spec):
+        self._spec = dict(spec or {})
+        img_p = str(self._spec.get('image') or '')
+        if img_p != self._bg_path:
+            self._bg_path = img_p
+            self._bg_pixmap = self._load_pixmap(img_p)
+        logo_p = str(self._spec.get('logo_path') or '')
+        if logo_p != self._logo_path:
+            self._logo_path = logo_p
+            self._logo_pixmap = self._load_pixmap(logo_p)
+        self.update()
+
+    def _load_pixmap(self, path):
+        if not path or not os.path.isfile(path):
+            return None
+        ext = os.path.splitext(path)[1].lower()
+        if ext in ('.png', '.jpg', '.jpeg', '.bmp', '.webp', '.gif'):
+            pm = QPixmap(path)
+            return pm if not pm.isNull() else None
+        return None
+
+    def _font_family(self, font_path, bold=True):
+        if font_path and os.path.isfile(font_path):
+            if font_path not in self._font_families:
+                try:
+                    fid = QFontDatabase.addApplicationFont(font_path)
+                    fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+                    self._font_families[font_path] = fams[0] if fams else ''
+                except Exception:
+                    self._font_families[font_path] = ''
+            if self._font_families[font_path]:
+                return self._font_families[font_path]
+        return 'Arial'
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        p.fillRect(self.rect(), QColor('#07070b'))
+
+        aw, ah = self.width() - 16, self.height() - 16
+        if aw <= 10 or ah <= 10:
+            return
+        if aw / float(ah) > self._aspect:
+            ch = ah
+            cw = int(ch * self._aspect)
+        else:
+            cw = aw
+            ch = int(cw / self._aspect)
+        rx = (self.width() - cw) // 2
+        ry = (self.height() - ch) // 2
+        canvas = QRectF(rx, ry, cw, ch)
+        self._canvas_rect = canvas
+        p.save()
+        p.setClipRect(canvas)
+
+        spec = self._spec or {}
+        dur = max(1.0, float(spec.get('duration', 5.0) or 5.0))
+        t = max(0.0, min(dur, self._t))
+        style_key = str(spec.get('style') or 'neon').lower()
+        style = INTRO_STYLES.get(style_key, INTRO_STYLES['neon'])
+        bg_mode = str(spec.get('bg_mode') or style.get('bg_mode', 'gradient')).lower()
+        c0 = QColor(fx_clean_color(spec.get('bg_color1'), style['bg'][0]))
+        c1 = QColor(fx_clean_color(spec.get('bg_color2'), style['bg'][1]))
+        accent = QColor(fx_clean_color(spec.get('accent'), style['accent']))
+        title_col = QColor(fx_clean_color(spec.get('color'), style['title']))
+        sub_col = QColor(fx_clean_color(spec.get('sub_color'), style['sub']))
+        shadow_col = QColor(fx_clean_color(spec.get('shadow_color'), style.get('shadow', '#000000')))
+        vfx = spec.get('vfx') or {}
+
+        # Background
+        if bg_mode == 'media' and self._bg_pixmap is not None:
+            scaled = self._bg_pixmap.scaled(
+                int(cw), int(ch), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation)
+            sx = (scaled.width() - cw) / 2.0
+            sy = (scaled.height() - ch) / 2.0
+            p.drawPixmap(QRectF(rx, ry, cw, ch), scaled, QRectF(sx, sy, cw, ch))
+            dim = max(0.0, min(0.85, float(spec.get('bg_dim', 0.25) or 0.0)))
+            if dim > 0:
+                p.fillRect(canvas, QColor(0, 0, 0, int(dim * 210)))
+        elif bg_mode == 'solid':
+            p.fillRect(canvas, c0)
+        else:
+            phase = math.sin(t * float(spec.get('bg_speed', 0.04) or 0.04) * 14.0) * 0.22
+            grad = QLinearGradient(rx, ry + ch * phase, rx + cw, ry + ch * (1.0 - phase))
+            grad.setColorAt(0.0, c0)
+            grad.setColorAt(1.0, c1)
+            p.fillRect(canvas, grad)
+
+        # Grid VFX
+        if vfx.get('grid'):
+            gp = QColor(accent)
+            gp.setAlpha(48)
+            p.setPen(QPen(gp, 1))
+            step = max(14, int(cw / 22))
+            gx = rx
+            while gx < rx + cw:
+                p.drawLine(int(gx), ry, int(gx), ry + ch)
+                gx += step
+            gy = ry
+            while gy < ry + ch:
+                p.drawLine(rx, int(gy), rx + cw, int(gy))
+                gy += step
+
+        # Sparkles handled by curved 4-point FX Studio star renderer below
+
+        # Scanlines VFX
+        if vfx.get('scanlines'):
+            p.setPen(QPen(QColor(0, 0, 0, 58), 1))
+            for sy in range(ry, ry + ch, max(4, int(ch / 80))):
+                p.drawLine(rx, sy, rx + cw, sy)
+
+        # Vignette VFX
+        if vfx.get('vignette'):
+            rad = QRadialGradient(canvas.center(), max(cw, ch) * 0.72)
+            rad.setColorAt(0.0, QColor(0, 0, 0, 0))
+            rad.setColorAt(1.0, QColor(0, 0, 0, 155))
+            p.fillRect(canvas, rad)
+
+        # Logo overlay
+        if self._logo_pixmap is not None:
+            lscale = max(0.05, min(0.65, float(spec.get('logo_scale', 0.18) or 0.18)))
+            lw = max(20, int(min(cw, ch) * lscale))
+            lpm = self._logo_pixmap.scaled(lw, lw, Qt.AspectRatioMode.KeepAspectRatio,
+                                           Qt.TransformationMode.SmoothTransformation)
+            lpos = str(spec.get('logo_pos') or 'above')
+            margin = max(10, int(min(cw, ch) * 0.045))
+            if lpos == 'top_left':
+                lx, ly = rx + margin, ry + margin
+            elif lpos == 'top_right':
+                lx, ly = rx + cw - lpm.width() - margin, ry + margin
+            elif lpos == 'bottom_left':
+                lx, ly = rx + margin, ry + ch - lpm.height() - margin
+            elif lpos == 'bottom_right':
+                lx, ly = rx + cw - lpm.width() - margin, ry + ch - lpm.height() - margin
+            elif lpos == 'below':
+                lx, ly = rx + (cw - lpm.width()) / 2.0, ry + ch * 0.78 - lpm.height() / 2.0
+            elif lpos == 'center_bg':
+                lx, ly = rx + (cw - lpm.width()) / 2.0, ry + (ch - lpm.height()) / 2.0
+            else:
+                lx, ly = rx + (cw - lpm.width()) / 2.0, ry + ch * 0.25 - lpm.height() / 2.0
+            p.drawPixmap(int(lx), int(ly), lpm)
+
+        # FX Studio live preview overlays (clipped to FX Crop / Area region)
+        fx_f = spec.get('fx_filters') or {}
+        _cr = str(spec.get('fx_crop_region') or 'full').lower()
+        _ap = max(0.20, min(1.0, float(spec.get('fx_area_pct', 100) or 100) / 100.0))
+        _tb = max(0.0, min(0.45, float(spec.get('fx_crop_tb_pct', 0) or 0) / 100.0))
+        _raw_r = spec.get('fx_area_rect')
+        if isinstance(_raw_r, (list, tuple)) and len(_raw_r) == 4:
+            _fx_rect = QRectF(rx + float(_raw_r[0]) * cw, ry + float(_raw_r[1]) * ch,
+                              float(_raw_r[2]) * cw, float(_raw_r[3]) * ch)
+        elif _cr == 'top':
+            _fx_rect = QRectF(rx, ry + ch * _tb, cw, ch * max(0.10, _ap * 0.5))
+        elif _cr == 'bottom':
+            _fh = ch * max(0.10, _ap * 0.5)
+            _fx_rect = QRectF(rx, ry + max(0.0, ch - _fh - ch * _tb), cw, _fh)
+        elif _cr == 'left':
+            _fx_rect = QRectF(rx, ry + ch * _tb, cw * max(0.10, _ap * 0.5), ch * max(0.10, 1.0 - 2 * _tb))
+        elif _cr == 'right':
+            _fw = cw * max(0.10, _ap * 0.5)
+            _fx_rect = QRectF(rx + cw - _fw, ry + ch * _tb, _fw, ch * max(0.10, 1.0 - 2 * _tb))
+        else:
+            _fw = cw * _ap
+            _fh = ch * max(0.10, _ap * (1.0 - 2 * _tb))
+            _fx_rect = QRectF(rx + (cw - _fw) / 2.0, ry + (ch - _fh) / 2.0, _fw, _fh)
+        p.save()
+        p.setClipRect(_fx_rect.intersected(canvas))
+        if fx_f.get('tint'):
+            tc = QColor(accent)
+            tc.setAlpha(int(65 * max(0.15, float(spec.get('fx_intensity', 60) or 60) / 100.0)))
+            p.fillRect(canvas, tc)
+        if fx_f.get('sparkle') or vfx.get('sparkles'):
+            for si in range(22):
+                sx = rx + ((si * 173 + 29) % 90 + 5) / 100.0 * cw
+                sy = ry + ((si * 107 + 17) % 84 + 8) / 100.0 * ch
+                tw = math.sin(t * 2.9 + si * 0.87)
+                if tw > 0.05:
+                    s_rad = max(5.0, min(cw, ch) * (0.015 + 0.010 * (si % 3)) * (0.55 + 0.45 * tw))
+                    inner = s_rad * 0.18
+                    # Soft outer glow
+                    glow_col = QColor(accent if si % 2 else QColor('#ffffff'))
+                    glow_col.setAlpha(int(tw * 110))
+                    rg = QRadialGradient(QPointF(sx, sy), s_rad * 1.35)
+                    rg.setColorAt(0.0, glow_col)
+                    rg.setColorAt(1.0, QColor(0, 0, 0, 0))
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QBrush(rg))
+                    p.drawEllipse(QPointF(sx, sy), s_rad * 1.35, s_rad * 1.35)
+                    # True curved 4-point star shape (never a '+' icon)
+                    star_path = QPainterPath()
+                    star_path.moveTo(sx, sy - s_rad)
+                    star_path.quadTo(sx + inner, sy - inner, sx + s_rad, sy)
+                    star_path.quadTo(sx + inner, sy + inner, sx, sy + s_rad)
+                    star_path.quadTo(sx - inner, sy + inner, sx - s_rad, sy)
+                    star_path.quadTo(sx - inner, sy - inner, sx, sy - s_rad)
+                    star_path.closeSubpath()
+                    core_col = QColor('#ffffff')
+                    core_col.setAlpha(int(min(1.0, 0.35 + 0.65 * tw) * 245))
+                    p.setBrush(core_col)
+                    p.drawPath(star_path)
+        if fx_f.get('shooting'):
+            for mi in range(3):
+                period = max(1.6, dur / (1.0 + mi * 0.35))
+                delay = mi * 0.55
+                prog = ((max(0.0, t - delay)) % period) / (period * 0.55)
+                if prog <= 1.0:
+                    hx = rx + prog * cw
+                    hy = ry + (0.12 + mi * 0.22) * ch + prog * ch * 0.32
+                    tx = hx - cw * 0.09
+                    ty = hy - ch * 0.045
+                    sg = QLinearGradient(tx, ty, hx, hy)
+                    c_tail = QColor(accent)
+                    c_tail.setAlpha(0)
+                    sg.setColorAt(0.0, c_tail)
+                    sg.setColorAt(1.0, QColor('#ffffff'))
+                    p.setPen(QPen(QBrush(sg), max(2.0, min(cw, ch) * 0.008)))
+                    p.drawLine(QPointF(tx, ty), QPointF(hx, hy))
+        if fx_f.get('border'):
+            bc = QColor(accent)
+            bc.setAlpha(200)
+            p.setPen(QPen(bc, max(2, int(cw / 180))))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(canvas.adjusted(8, 8, -8, -8))
+
+        p.restore()
+        # Neon border VFX
+        if vfx.get('neon_border'):
+            nb = QColor(accent)
+            nb.setAlpha(150)
+            p.setPen(QPen(nb, max(2, int(cw / 220))))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(canvas.adjusted(2, 2, -2, -2))
+
+        anim = str(spec.get('animation') or 'fade').lower()
+        # Animation alpha + motion
+        if anim == 'none':
+            alpha = 1.0
+        else:
+            fi = min(0.45, dur / 4.0)
+            fo = min(0.5, dur / 4.0)
+            if t < fi:
+                alpha = max(0.0, t / fi)
+            elif t > dur - fo:
+                alpha = max(0.0, (dur - t) / fo)
+            else:
+                alpha = 1.0
+        y_off = 0.0
+        x_off = 0.0
+        zoom_mul = 1.0
+        full_title = str(spec.get('title') or 'Welcome back')
+        title_text = full_title
+        if anim == 'slide_up':
+            y_off = max(0.0, 1.0 - t / 0.65) * ch * 0.14
+        elif anim == 'slide_down':
+            y_off = -max(0.0, 1.0 - t / 0.65) * ch * 0.14
+        elif anim == 'zoom':
+            zoom_mul = 0.72 + 0.28 * min(1.0, t / 0.55)
+        elif anim == 'glitch':
+            x_off = (6.0 * math.sin(t * 52.0)) if t < 0.9 else (1.5 * math.sin(t * 18.0))
+        elif anim == 'cinematic':
+            y_off = max(0.0, 1.0 - t / 0.9) * ch * 0.04
+            zoom_mul = 0.92 + 0.08 * min(1.0, t / dur)
+        elif anim == 'typewriter':
+            frac = min(1.0, t / max(0.6, min(2.0, dur * 0.45)))
+            title_text = title_text[:max(1, int(len(title_text) * frac))]
+
+        t_scale = max(0.5, min(1.8, float(spec.get('title_scale', 1.0) or 1.0)))
+        s_scale = max(0.5, min(1.8, float(spec.get('sub_scale', 1.0) or 1.0)))
+        g_scale = max(0.5, min(2.2, float(spec.get('tagline_scale', 1.0) or 1.0)))
+        y_shift = float(spec.get('text_y_offset', 0.0) or 0.0) * ch
+        if self._logo_pixmap is not None and str(spec.get('logo_pos') or 'above') == 'above':
+            y_shift += ch * 0.06
+        align = str(spec.get('align') or 'center').lower()
+        qt_align = ((Qt.AlignmentFlag.AlignLeft if align == 'left'
+                    else Qt.AlignmentFlag.AlignRight if align == 'right'
+                    else Qt.AlignmentFlag.AlignHCenter)
+                    | Qt.AlignmentFlag.AlignVCenter
+                    | Qt.TextFlag.TextDontClip)
+        pad = cw * 0.06
+        avail_w = max(40.0, cw - pad * 2)
+
+        def _make_font(family, px, bold):
+            f = QFont(family)
+            f.setBold(bold)
+            px = max(6, int(round(px)))
+            f.setPixelSize(px)
+            return f, px
+
+        # Compute exact export-resolution sizes and scale down proportionally to
+        # the preview canvas so preview text size matches the final export 1:1.
+        _exp_w, _exp_h = (int(self._target_aspect_w), int(self._target_aspect_h)) if (
+            getattr(self, '_target_aspect_w', 0) and getattr(self, '_target_aspect_h', 0)
+        ) else (1920, 1080)
+        _exp_scale_to_preview = ch / float(max(64, _exp_h))
+        _exp_title_px = _intro_title_size(full_title or 'A', _exp_w, _exp_h, t_scale)
+        _exp_sub_px = max(14, int(_exp_title_px * 0.34 * s_scale))
+        _exp_tag_px = max(12, int(_exp_sub_px * 0.90 * g_scale))
+
+        raw_title_px = max(8, int(round(_exp_title_px * zoom_mul * _exp_scale_to_preview)))
+        tf, title_px = _make_font(self._font_family(spec.get('title_font'), True),
+                                  raw_title_px, True)
+        raw_sub_px = max(6, int(round(_exp_sub_px * _exp_scale_to_preview)))
+        subtitle = str(spec.get('subtitle') or '')
+        sf, sub_px = _make_font(self._font_family(spec.get('sub_font'), False),
+                                raw_sub_px, False)
+        raw_tag_px = max(6, int(round(_exp_tag_px * _exp_scale_to_preview)))
+        tagline = str(spec.get('tagline') or '')
+        gf, tag_px = _make_font(self._font_family(spec.get('sub_font'), False),
+                                raw_tag_px, False)
+
+        from PyQt6.QtGui import QFontMetrics
+        t_h = max(ch * 0.16, QFontMetrics(tf).height() * 1.18)
+        s_h = (max(ch * 0.08, QFontMetrics(sf).height() * 1.25) if subtitle else 0.0)
+        g_h = (max(ch * 0.07, QFontMetrics(gf).height() * 1.25) if tagline else 0.0)
+        gap_ts = ch * 0.018 if subtitle else 0.0
+        gap_sg = ch * 0.012 if tagline else 0.0
+        total_h = t_h + gap_ts + s_h + gap_sg + g_h
+        block_top = ry + (ch - total_h) / 2.0 + y_shift
+
+        t_rect = QRectF(rx + pad + x_off, block_top + y_off, avail_w, t_h)
+        s_rect = QRectF(rx + pad, block_top + t_h + gap_ts, avail_w, s_h)
+        g_rect = QRectF(rx + pad, block_top + t_h + gap_ts + s_h + gap_sg, avail_w, g_h)
+
+        p.setFont(tf)
+        p.setOpacity(alpha)
+
+        if vfx.get('rgb_split') or anim == 'glitch':
+            p.setPen(QColor('#ff2d55'))
+            p.drawText(t_rect.translated(-3, 0), qt_align, title_text)
+            p.setPen(QColor('#00f0ff'))
+            p.drawText(t_rect.translated(3, 0), qt_align, title_text)
+
+        sc = QColor(shadow_col)
+        sc.setAlpha(185)
+        p.setPen(sc)
+        p.drawText(t_rect.translated(2, 2), qt_align, title_text)
+        p.setPen(title_col)
+        p.drawText(t_rect, qt_align, title_text)
+
+        if vfx.get('underline'):
+            uw = cw * 0.22
+            if align == 'left':
+                ux = rx + pad
+            elif align == 'right':
+                ux = rx + cw - pad - uw
+            else:
+                ux = rx + (cw - uw) / 2.0
+            p.fillRect(QRectF(ux, block_top + t_h + max(2.0, ch * 0.004), uw, max(2, ch / 120)), accent)
+
+        if subtitle:
+            p.setFont(sf)
+            p.setPen(sub_col)
+            p.drawText(s_rect, qt_align, subtitle)
+
+        if tagline:
+            p.setFont(gf)
+            p.setPen(accent)
+            p.drawText(g_rect, qt_align, tagline)
+
+        p.setOpacity(1.0)
+        if vfx.get('letterbox'):
+            bh = int(ch * 0.095)
+            p.fillRect(QRectF(rx, ry, cw, bh), QColor('#000000'))
+            p.fillRect(QRectF(rx, ry + ch - bh, cw, bh), QColor('#000000'))
+
+        p.restore()
+        p.setPen(QPen(QColor(255, 255, 255, 35), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(canvas)
+        if self._fx_edit_mode:
+            fr = self._pixel_fx_rect()
+            if fr.width() > 4 and fr.height() > 4:
+                p.setPen(QPen(QColor('#00ff88'), 2, Qt.PenStyle.DashLine))
+                p.setBrush(QColor(0, 255, 136, 22))
+                p.drawRect(fr)
+                p.setPen(QPen(QColor('#0b0b11'), 1))
+                p.setBrush(QColor('#00ff88'))
+                for pt in (fr.topLeft(), fr.topRight(), fr.bottomLeft(), fr.bottomRight()):
+                    p.drawRect(QRectF(pt.x() - 5, pt.y() - 5, 10, 10))
+
+
+class IntroBuilderDialog(QDialog):
+    """Full tabbed Intro Studio: live preview, fonts, colors, animations, backgrounds, logo, VFX, SFX & templates."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.setWindowTitle('Intro Studio — Custom Intro & VFX Creator')
+        self.setMinimumSize(1020, 680)
+        self.setStyleSheet(
+            "QDialog { background: #0d0d13; color: #e8e8ef; }"
+            "QLabel { color: #e8e8ef; }"
+            "QTabWidget::pane { border: 1px solid rgba(255,255,255,0.10); border-radius: 8px; background: #13131c; }"
+            "QTabBar::tab { background: #171722; color: #aeb3c2; padding: 8px 14px; border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 3px; }"
+            "QTabBar::tab:selected { background: #1f2233; color: #7df9ff; font-weight: 700; }"
+            "QGroupBox { border: 1px solid rgba(255,255,255,0.09); border-radius: 8px; margin-top: 8px; padding-top: 10px; color: #cfd3e2; font-weight: 700; }"
+            "QLineEdit, QComboBox, QDoubleSpinBox { background: #0b0b11; border: 1px solid rgba(255,255,255,0.14); border-radius: 6px; padding: 4px 8px; color: #f0f2f8; }"
+        )
+
+        self._colors = {
+            'title': '#ffffff',
+            'accent': '#ff4fd8',
+            'sub': '#7df9ff',
+            'shadow': '#000000',
+            'bg1': '#120018',
+            'bg2': '#00243a',
+        }
+        self._bg_image_path = ''
+        self._logo_path = ''
+        self._audio_path = ''
+        self._fx_area_rect = None
+        self._sfx_player = None
+        self._sfx_output = None
+        self._sfx_tmp = None
+        self._templates = []
+        self._loading = False
+
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(40)
+        self._play_timer.timeout.connect(self._tick_preview)
+        self._playing = False
+        self._preview_t = 1.2
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        head_row = QHBoxLayout()
+        head = QLabel('🎬 Intro Studio')
+        head.setStyleSheet('font-size: 20px; font-weight: 800; color: #7df9ff;')
+        head_row.addWidget(head)
+        sub_head = QLabel('Create custom intros with VFX, fonts, animations, logos & synth SFX — 100% built in.')
+        sub_head.setStyleSheet('color: rgba(255,255,255,0.55); font-size: 12px; margin-left: 8px;')
+        head_row.addWidget(sub_head)
+        head_row.addStretch()
+        root.addLayout(head_row)
+
+        split = QHBoxLayout()
+        split.setSpacing(14)
+
+        # ---- Left: Live preview ----
+        left = QVBoxLayout()
+        left.setSpacing(8)
+        self.preview = IntroPreviewCanvas(self)
+        self.preview.fxAreaChanged.connect(self._on_fx_area_dragged)
+        try:
+            w, h = self.app._resolve_intro_canvas_size('auto_pool')
+            self.preview.set_aspect(w, h)
+        except Exception:
+            pass
+        left.addWidget(self.preview, stretch=1)
+
+        ctrl_row = QHBoxLayout()
+        self.play_btn = QPushButton('▶ Play')
+        self.play_btn.setMinimumWidth(86)
+        self.play_btn.setMinimumHeight(32)
+        self.play_btn.clicked.connect(self._toggle_play)
+        self.scrub = QSlider(Qt.Orientation.Horizontal)
+        self.scrub.setRange(0, 500)
+        self.scrub.setValue(120)
+        self.scrub.valueChanged.connect(self._on_scrub)
+        self.time_lbl = QLabel('1.2s / 5.0s')
+        self.time_lbl.setMinimumWidth(82)
+        self.time_lbl.setStyleSheet('font-family: Consolas, monospace; font-size: 11px; color: #aeb3c2;')
+        ctrl_row.addWidget(self.play_btn)
+        ctrl_row.addWidget(self.scrub, stretch=1)
+        ctrl_row.addWidget(self.time_lbl)
+        left.addLayout(ctrl_row)
+
+        self.info = QLabel('')
+        self.info.setWordWrap(True)
+        self.info.setStyleSheet('color: rgba(255,255,255,0.45); font-size: 11px;')
+        left.addWidget(self.info)
+        split.addLayout(left, stretch=5)
+
+        # ---- Right: Tabbed controls ----
+        self.tabs = QTabWidget()
+        self.tabs.setMinimumWidth(460)
+        self._build_templates_tab()
+        self._build_text_tab()
+        self._build_bg_logo_tab()
+        self._build_vfx_tab()
+        self._build_audio_tab()
+        split.addWidget(self.tabs, stretch=4)
+        root.addLayout(split, stretch=1)
+
+        # Bottom action bar
+        bot = QHBoxLayout()
+        bot.addStretch()
+        cancel = QPushButton('Cancel')
+        cancel.setMinimumSize(110, 40)
+        cancel.clicked.connect(self.reject)
+        create = QPushButton('Render & Create Intro')
+        create.setMinimumSize(210, 42)
+        create.setStyleSheet('font-size: 14px; font-weight: 800; background: #00ff88; color: black; border-radius: 9px;')
+        create.clicked.connect(self._create)
+        bot.addWidget(cancel)
+        bot.addWidget(create)
+        root.addLayout(bot)
+
+        self._apply_preset('neon')
+        self._refresh_templates_list()
+        self._refresh_info()
+        self._update_preview()
+
+    def _color_btn(self, key):
+        btn = QPushButton(self._colors[key])
+        btn.setMinimumHeight(28)
+        btn.clicked.connect(lambda _=False, k=key: self._pick_color(k))
+        return btn
+
+    def _paint_color_btn(self, btn, hex_col):
+        r, g, b = fx_hex_to_rgb(hex_col)
+        lum = 0.299 * r + 0.587 * g + 0.114 * b
+        fg = '#000000' if lum > 145 else '#ffffff'
+        btn.setText(hex_col)
+        btn.setStyleSheet('background: %s; color: %s; font-weight: 700; border-radius: 6px; padding: 3px 8px;' % (hex_col, fg))
+
+    def _pick_color(self, key):
+        col = QColorDialog.getColor(QColor(self._colors[key]), self, 'Pick color')
+        if col.isValid():
+            self._colors[key] = col.name()
+            self._refresh_color_buttons()
+            self._update_preview()
+
+    def _refresh_color_buttons(self):
+        for k, btn in self._color_buttons.items():
+            self._paint_color_btn(btn, self._colors[k])
+
+    def _build_templates_tab(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        form = QFormLayout()
+        self.style_combo = QComboBox()
+        for key, meta in INTRO_STYLES.items():
+            self.style_combo.addItem(meta['label'], key)
+        self.style_combo.currentIndexChanged.connect(lambda: self._apply_preset(self.style_combo.currentData()))
+
+        self.duration_spin = QDoubleSpinBox()
+        self.duration_spin.setRange(1.0, 30.0)
+        self.duration_spin.setDecimals(1)
+        self.duration_spin.setSingleStep(0.5)
+        self.duration_spin.setValue(5.0)
+        self.duration_spin.setSuffix(' s')
+        self.duration_spin.valueChanged.connect(self._on_duration_changed)
+
+        self.orientation_combo = QComboBox()
+        self.orientation_combo.addItem('Auto (Match Media Pool)', 'auto_pool')
+        self.orientation_combo.addItem('Landscape (1920×1080 — 16:9)', 'landscape')
+        self.orientation_combo.addItem('Landscape 4K (3840×2160 — 16:9)', 'landscape_4k')
+        self.orientation_combo.addItem('Vertical / Shorts (1080×1920 — 9:16)', 'vertical')
+        self.orientation_combo.addItem('Square (1080×1080 — 1:1)', 'square')
+        self.orientation_combo.addItem('Auto (Match Timeline)', 'auto_timeline')
+        self.orientation_combo.currentIndexChanged.connect(self._on_orientation_changed)
+
+        self.insert_combo = QComboBox()
+        self.insert_combo.addItem('Insert at 00:00 (shift timeline right)', 'prepend')
+        self.insert_combo.addItem('Add at current playhead', 'playhead')
+        self.insert_combo.addItem('Save to Media Library only', 'library')
+
+        form.addRow('Style Preset:', self.style_combo)
+        form.addRow('Orientation:', self.orientation_combo)
+        form.addRow('Length:', self.duration_spin)
+        form.addRow('Placement:', self.insert_combo)
+        lay.addLayout(form)
+
+        grp = QGroupBox('Saved Templates')
+        glay = QVBoxLayout(grp)
+        self.tpl_list = QListWidget()
+        self.tpl_list.setStyleSheet('QListWidget { background: #0b0b11; border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: #e8e8ef; }')
+        glay.addWidget(self.tpl_list, stretch=1)
+        trow = QHBoxLayout()
+        save_b = QPushButton('Save current…')
+        save_b.clicked.connect(self._save_template)
+        load_b = QPushButton('Load')
+        load_b.clicked.connect(self._load_template)
+        del_b = QPushButton('Delete')
+        del_b.clicked.connect(self._delete_template)
+        trow.addWidget(save_b)
+        trow.addWidget(load_b)
+        trow.addWidget(del_b)
+        glay.addLayout(trow)
+        lay.addWidget(grp, stretch=1)
+        self.tabs.addTab(tab, 'Templates')
+
+    def _build_text_tab(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self.title_edit = QLineEdit('Welcome back')
+        self.title_edit.textChanged.connect(self._update_preview)
+        self.subtitle_edit = QLineEdit('')
+        self.subtitle_edit.setPlaceholderText('optional — e.g. Episode 12')
+        self.subtitle_edit.textChanged.connect(self._update_preview)
+        self.tagline_edit = QLineEdit('')
+        self.tagline_edit.setPlaceholderText('optional — e.g. Subscribe & Enjoy')
+        self.tagline_edit.textChanged.connect(self._update_preview)
+
+        self.anim_combo = QComboBox()
+        for key, label in INTRO_ANIMATIONS:
+            self.anim_combo.addItem(label, key)
+        self.anim_combo.currentIndexChanged.connect(self._update_preview)
+
+        self.align_combo = QComboBox()
+        self.align_combo.addItem('Center', 'center')
+        self.align_combo.addItem('Left', 'left')
+        self.align_combo.addItem('Right', 'right')
+        self.align_combo.currentIndexChanged.connect(self._update_preview)
+
+        fonts = scan_system_fonts()
+        self.title_font_combo = QComboBox()
+        self.sub_font_combo = QComboBox()
+        self.title_font_combo.addItem('Default Bold', '')
+        self.sub_font_combo.addItem('Default Regular', '')
+        for name, fp in fonts:
+            self.title_font_combo.addItem(name, fp)
+            self.sub_font_combo.addItem(name, fp)
+        self.title_font_combo.currentIndexChanged.connect(self._update_preview)
+        self.sub_font_combo.currentIndexChanged.connect(self._update_preview)
+
+        tf_row = QHBoxLayout()
+        tf_row.addWidget(self.title_font_combo, stretch=1)
+        tf_browse = QPushButton('Browse…')
+        tf_browse.clicked.connect(lambda: self._browse_font(self.title_font_combo))
+        tf_row.addWidget(tf_browse)
+
+        sf_row = QHBoxLayout()
+        sf_row.addWidget(self.sub_font_combo, stretch=1)
+        sf_browse = QPushButton('Browse…')
+        sf_browse.clicked.connect(lambda: self._browse_font(self.sub_font_combo))
+        sf_row.addWidget(sf_browse)
+
+        self.title_scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self.title_scale_slider.setRange(50, 170)
+        self.title_scale_slider.setValue(100)
+        self.title_scale_slider.valueChanged.connect(self._update_preview)
+
+        self.sub_scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self.sub_scale_slider.setRange(50, 170)
+        self.sub_scale_slider.setValue(100)
+        self.sub_scale_slider.valueChanged.connect(self._update_preview)
+
+        self.tagline_scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self.tagline_scale_slider.setRange(50, 220)
+        self.tagline_scale_slider.setValue(100)
+        self.tagline_scale_slider.valueChanged.connect(self._update_preview)
+
+        self.outline_slider = QSlider(Qt.Orientation.Horizontal)
+        self.outline_slider.setRange(0, 14)
+        self.outline_slider.setValue(3)
+        self.outline_slider.valueChanged.connect(self._update_preview)
+
+        self.yoff_slider = QSlider(Qt.Orientation.Horizontal)
+        self.yoff_slider.setRange(-30, 30)
+        self.yoff_slider.setValue(0)
+        self.yoff_slider.valueChanged.connect(self._update_preview)
+
+        self._color_buttons = {
+            'title': self._color_btn('title'),
+            'sub': self._color_btn('sub'),
+            'accent': self._color_btn('accent'),
+            'shadow': self._color_btn('shadow'),
+            'bg1': self._color_btn('bg1'),
+            'bg2': self._color_btn('bg2'),
+        }
+
+        cgrid = QHBoxLayout()
+        for label, key in (('Title', 'title'), ('Sub', 'sub'), ('Accent', 'accent'), ('Shadow', 'shadow')):
+            cv = QVBoxLayout()
+            lbl = QLabel(label)
+            lbl.setStyleSheet('font-size: 10px; color: #aeb3c2;')
+            cv.addWidget(lbl)
+            cv.addWidget(self._color_buttons[key])
+            cgrid.addLayout(cv)
+
+        form.addRow('Title:', self.title_edit)
+        form.addRow('Subtitle:', self.subtitle_edit)
+        form.addRow('Tagline:', self.tagline_edit)
+        form.addRow('Animation:', self.anim_combo)
+        form.addRow('Alignment:', self.align_combo)
+        form.addRow('Title Font:', tf_row)
+        form.addRow('Sub Font:', sf_row)
+        form.addRow('Title Size:', self.title_scale_slider)
+        form.addRow('Sub Size:', self.sub_scale_slider)
+        form.addRow('Tagline Size:', self.tagline_scale_slider)
+        form.addRow('Outline Width:', self.outline_slider)
+        form.addRow('Vertical Offset:', self.yoff_slider)
+        lay.addLayout(form)
+        lay.addLayout(cgrid)
+        lay.addStretch(1)
+        self.tabs.addTab(tab, 'Text & Fonts')
+
+    def _build_bg_logo_tab(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        bg_grp = QGroupBox('Background')
+        bgf = QFormLayout(bg_grp)
+        self.bg_mode_combo = QComboBox()
+        self.bg_mode_combo.addItem('Animated Gradient', 'gradient')
+        self.bg_mode_combo.addItem('Solid Color', 'solid')
+        self.bg_mode_combo.addItem('Custom Image / Video', 'media')
+        self.bg_mode_combo.addItem('First Frame of Timeline', 'timeline')
+        self.bg_mode_combo.currentIndexChanged.connect(self._update_preview)
+
+        crow = QHBoxLayout()
+        crow.addWidget(QLabel('Color 1:'))
+        crow.addWidget(self._color_buttons['bg1'], stretch=1)
+        crow.addWidget(QLabel('Color 2:'))
+        crow.addWidget(self._color_buttons['bg2'], stretch=1)
+
+        self.bg_speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.bg_speed_slider.setRange(0, 20)
+        self.bg_speed_slider.setValue(4)
+        self.bg_speed_slider.valueChanged.connect(self._update_preview)
+
+        bg_file_row = QHBoxLayout()
+        self.bg_file_lbl = QLabel('No custom file selected')
+        self.bg_file_lbl.setStyleSheet('color: rgba(255,255,255,0.55); font-size: 11px;')
+        bg_browse = QPushButton('Browse…')
+        bg_browse.clicked.connect(self._browse_bg_media)
+        bg_clear = QPushButton('Clear')
+        bg_clear.clicked.connect(self._clear_bg_media)
+        bg_file_row.addWidget(self.bg_file_lbl, stretch=1)
+        bg_file_row.addWidget(bg_browse)
+        bg_file_row.addWidget(bg_clear)
+
+        self.bg_blur_slider = QSlider(Qt.Orientation.Horizontal)
+        self.bg_blur_slider.setRange(0, 50)
+        self.bg_blur_slider.setValue(18)
+        self.bg_blur_slider.valueChanged.connect(self._update_preview)
+
+        self.bg_dim_slider = QSlider(Qt.Orientation.Horizontal)
+        self.bg_dim_slider.setRange(0, 80)
+        self.bg_dim_slider.setValue(25)
+        self.bg_dim_slider.valueChanged.connect(self._update_preview)
+
+        self.ken_burns_cb = QCheckBox('Slow Ken Burns zoom on image backgrounds')
+        self.ken_burns_cb.toggled.connect(self._update_preview)
+
+        bgf.addRow('Mode:', self.bg_mode_combo)
+        bgf.addRow('Colors:', crow)
+        bgf.addRow('Motion Speed:', self.bg_speed_slider)
+        bgf.addRow('Image / Video:', bg_file_row)
+        bgf.addRow('Blur:', self.bg_blur_slider)
+        bgf.addRow('Darken:', self.bg_dim_slider)
+        bgf.addRow('', self.ken_burns_cb)
+        lay.addWidget(bg_grp)
+
+        lg_grp = QGroupBox('Logo / PNG Overlay')
+        lgf = QFormLayout(lg_grp)
+        lrow = QHBoxLayout()
+        self.logo_lbl = QLabel('No logo selected')
+        self.logo_lbl.setStyleSheet('color: rgba(255,255,255,0.55); font-size: 11px;')
+        lb = QPushButton('Browse…')
+        lb.clicked.connect(self._browse_logo)
+        lc = QPushButton('Clear')
+        lc.clicked.connect(self._clear_logo)
+        lrow.addWidget(self.logo_lbl, stretch=1)
+        lrow.addWidget(lb)
+        lrow.addWidget(lc)
+
+        self.logo_pos_combo = QComboBox()
+        for key, label in INTRO_LOGO_POSITIONS:
+            self.logo_pos_combo.addItem(label, key)
+        self.logo_pos_combo.currentIndexChanged.connect(self._update_preview)
+
+        self.logo_scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self.logo_scale_slider.setRange(6, 55)
+        self.logo_scale_slider.setValue(18)
+        self.logo_scale_slider.valueChanged.connect(self._update_preview)
+
+        lgf.addRow('Logo File:', lrow)
+        lgf.addRow('Position:', self.logo_pos_combo)
+        lgf.addRow('Size:', self.logo_scale_slider)
+        lay.addWidget(lg_grp)
+        lay.addStretch(1)
+        self.tabs.addTab(tab, 'Background & Logo')
+
+    def _build_vfx_tab(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+        hint = QLabel('Toggle visual effects live in the preview and burned into the final intro MP4.')
+        hint.setWordWrap(True)
+        hint.setStyleSheet('color: rgba(255,255,255,0.55); font-size: 11px;')
+        lay.addWidget(hint)
+
+        self.vfx_checks = {}
+        items = [
+            ('neon_border', 'Neon Glow Border around frame'),
+            ('grid',        'Retro Perspective / Synth Grid'),
+            ('rgb_split',   'RGB Split / Chromatic Glitch'),
+            ('sparkles',    'Animated Twinkling Sparkles / Stars'),
+            ('vignette',    'Cinematic Vignette'),
+            ('scanlines',   'CRT Scanlines'),
+            ('grain',       'Film Grain / Noise Texture'),
+            ('letterbox',   'Widescreen Letterbox Bars'),
+            ('underline',   'Accent Underline Bar under title'),
+        ]
+        for key, label in items:
+            cb = QCheckBox(label)
+            cb.toggled.connect(self._update_preview)
+            self.vfx_checks[key] = cb
+            lay.addWidget(cb)
+        fx_grp = QGroupBox('FX Studio Filter Layers (Merged)')
+        fxl = QVBoxLayout(fx_grp)
+        int_row = QHBoxLayout()
+        int_row.addWidget(QLabel('FX Intensity:'))
+        self.fx_intensity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.fx_intensity_slider.setRange(10, 100)
+        self.fx_intensity_slider.setValue(65)
+        self.fx_intensity_lbl = QLabel('65%')
+        self.fx_intensity_slider.valueChanged.connect(lambda v: (self.fx_intensity_lbl.setText('%d%%' % v), self._update_preview()))
+        int_row.addWidget(self.fx_intensity_slider, stretch=1)
+        int_row.addWidget(self.fx_intensity_lbl)
+        fxl.addLayout(int_row)
+
+        self.fx_filter_checks = {}
+        fx_grid = QGridLayout()
+        fx_keys = list(VIDEO_FX_PRESETS.items())
+        for idx, (fkey, fmeta) in enumerate(fx_keys):
+            if fkey in ('vignette', 'grain', 'letterbox'):
+                continue
+            fcb = QCheckBox(fmeta['label'])
+            fcb.toggled.connect(self._update_preview)
+            self.fx_filter_checks[fkey] = fcb
+            r = idx // 2
+            c = idx % 2
+            fx_grid.addWidget(fcb, r, c)
+        fxl.addLayout(fx_grid)
+
+        crop_form = QFormLayout()
+        crop_form.setSpacing(6)
+        self.fx_crop_region_combo = QComboBox()
+        self.fx_crop_region_combo.addItem('Full Frame', 'full')
+        self.fx_crop_region_combo.addItem('Center Region', 'center')
+        self.fx_crop_region_combo.addItem('Top Band Only', 'top')
+        self.fx_crop_region_combo.addItem('Bottom Band Only', 'bottom')
+        self.fx_crop_region_combo.addItem('Left Side Only', 'left')
+        self.fx_crop_region_combo.addItem('Right Side Only', 'right')
+        self.fx_crop_region_combo.currentIndexChanged.connect(self._update_preview)
+
+        area_row = QHBoxLayout()
+        self.fx_area_slider = QSlider(Qt.Orientation.Horizontal)
+        self.fx_area_slider.setRange(20, 100)
+        self.fx_area_slider.setValue(100)
+        self.fx_area_lbl = QLabel('100%')
+        self.fx_area_slider.valueChanged.connect(lambda v: (self.fx_area_lbl.setText('%d%%' % v), self._update_preview()))
+        area_row.addWidget(self.fx_area_slider, stretch=1)
+        area_row.addWidget(self.fx_area_lbl)
+
+        tb_row = QHBoxLayout()
+        self.fx_crop_tb_slider = QSlider(Qt.Orientation.Horizontal)
+        self.fx_crop_tb_slider.setRange(0, 45)
+        self.fx_crop_tb_slider.setValue(0)
+        self.fx_crop_tb_lbl = QLabel('0%')
+        self.fx_crop_tb_slider.valueChanged.connect(lambda v: (self.fx_crop_tb_lbl.setText('%d%%' % v), self._update_preview()))
+        tb_row.addWidget(self.fx_crop_tb_slider, stretch=1)
+        tb_row.addWidget(self.fx_crop_tb_lbl)
+
+        drag_row = QHBoxLayout()
+        self.fx_drag_btn = QPushButton('✋ Drag / Crop FX on Preview')
+        self.fx_drag_btn.setCheckable(True)
+        self.fx_drag_btn.setMinimumHeight(30)
+        self.fx_drag_btn.setToolTip('Toggle to drag and resize the green FX area box directly on the preview canvas.')
+        self.fx_drag_btn.toggled.connect(self._toggle_fx_drag_mode)
+        self.fx_fill_btn = QPushButton('Fill Frame')
+        self.fx_fill_btn.setMinimumHeight(30)
+        self.fx_fill_btn.clicked.connect(self._reset_fx_area_full)
+        drag_row.addWidget(self.fx_drag_btn, stretch=1)
+        drag_row.addWidget(self.fx_fill_btn)
+        fxl.addLayout(drag_row)
+
+        crop_form.addRow('FX Crop Region:', self.fx_crop_region_combo)
+        crop_form.addRow('FX Area Size:', area_row)
+        crop_form.addRow('Top/Bottom Inset:', tb_row)
+        fxl.addLayout(crop_form)
+
+        lay.addWidget(fx_grp)
+        lay.addStretch(1)
+        self.tabs.addTab(tab, 'VFX')
+
+    def _build_audio_tab(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+        form = QFormLayout()
+
+        self.audio_mode_combo = QComboBox()
+        self.audio_mode_combo.addItem('Built-in Synth SFX', 'sfx')
+        self.audio_mode_combo.addItem('Custom Audio File (.mp3/.wav)', 'file')
+        self.audio_mode_combo.addItem('None (Silent)', 'none')
+
+        self.sfx_combo = QComboBox()
+        for key, label in INTRO_SFX_PRESETS:
+            self.sfx_combo.addItem(label, key)
+
+        arow = QHBoxLayout()
+        self.audio_file_lbl = QLabel('No audio file selected')
+        self.audio_file_lbl.setStyleSheet('color: rgba(255,255,255,0.55); font-size: 11px;')
+        ab = QPushButton('Browse…')
+        ab.clicked.connect(self._browse_audio)
+        ac = QPushButton('Clear')
+        ac.clicked.connect(self._clear_audio)
+        arow.addWidget(self.audio_file_lbl, stretch=1)
+        arow.addWidget(ab)
+        arow.addWidget(ac)
+
+        self.audio_vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.audio_vol_slider.setRange(-30, 6)
+        self.audio_vol_slider.setValue(-2)
+        self.audio_vol_lbl = QLabel('-2 dB')
+        self.audio_vol_slider.valueChanged.connect(lambda v: self.audio_vol_lbl.setText('%+d dB' % v))
+        vrow = QHBoxLayout()
+        vrow.addWidget(self.audio_vol_slider, stretch=1)
+        vrow.addWidget(self.audio_vol_lbl)
+
+        self.audio_offset_spin = QDoubleSpinBox()
+        self.audio_offset_spin.setRange(0.0, 10.0)
+        self.audio_offset_spin.setSingleStep(0.1)
+        self.audio_offset_spin.setSuffix(' s')
+
+        self.audio_fade_in_spin = QDoubleSpinBox()
+        self.audio_fade_in_spin.setRange(0.01, 4.0)
+        self.audio_fade_in_spin.setSingleStep(0.05)
+        self.audio_fade_in_spin.setValue(0.08)
+        self.audio_fade_in_spin.setSuffix(' s')
+
+        self.audio_fade_out_spin = QDoubleSpinBox()
+        self.audio_fade_out_spin.setRange(0.05, 5.0)
+        self.audio_fade_out_spin.setSingleStep(0.1)
+        self.audio_fade_out_spin.setValue(0.6)
+        self.audio_fade_out_spin.setSuffix(' s')
+
+        form.addRow('Audio Mode:', self.audio_mode_combo)
+        form.addRow('Synth SFX Preset:', self.sfx_combo)
+        form.addRow('Custom Audio:', arow)
+        form.addRow('Volume:', vrow)
+        form.addRow('Start Offset:', self.audio_offset_spin)
+        form.addRow('Fade In:', self.audio_fade_in_spin)
+        form.addRow('Fade Out:', self.audio_fade_out_spin)
+        lay.addLayout(form)
+
+        prev_btn = QPushButton('🔊 Preview Audio / SFX')
+        prev_btn.setMinimumHeight(34)
+        prev_btn.clicked.connect(self._preview_audio)
+        stop_btn = QPushButton('⏹ Stop Audio Preview')
+        stop_btn.setMinimumHeight(32)
+        stop_btn.clicked.connect(self._stop_audio_preview)
+        prow = QHBoxLayout()
+        prow.addWidget(prev_btn)
+        prow.addWidget(stop_btn)
+        lay.addLayout(prow)
+        lay.addStretch(1)
+        self.tabs.addTab(tab, 'Audio / SFX')
+
+    def _browse_font(self, combo):
+        fp, _ = QFileDialog.getOpenFileName(self, 'Select font file', '', 'Fonts (*.ttf *.otf)')
+        if fp:
+            name = os.path.splitext(os.path.basename(fp))[0] + ' (custom)'
+            combo.addItem(name, fp)
+            combo.setCurrentIndex(combo.count() - 1)
+            self._update_preview()
+
+    def _browse_bg_media(self):
+        fp, _ = QFileDialog.getOpenFileName(
+            self, 'Select background image or video', '',
+            'Media (*.png *.jpg *.jpeg *.webp *.bmp *.mp4 *.mov *.mkv *.webm)')
+        if fp:
+            self._bg_image_path = fp
+            self.bg_file_lbl.setText(os.path.basename(fp))
+            idx = self.bg_mode_combo.findData('media')
+            if idx >= 0:
+                self.bg_mode_combo.setCurrentIndex(idx)
+            self._update_preview()
+
+    def _clear_bg_media(self):
+        self._bg_image_path = ''
+        self.bg_file_lbl.setText('No custom file selected')
+        self._update_preview()
+
+    def _browse_logo(self):
+        fp, _ = QFileDialog.getOpenFileName(
+            self, 'Select logo image', '', 'Images (*.png *.jpg *.jpeg *.webp *.bmp)')
+        if fp:
+            self._logo_path = fp
+            self.logo_lbl.setText(os.path.basename(fp))
+            self._update_preview()
+
+    def _clear_logo(self):
+        self._logo_path = ''
+        self.logo_lbl.setText('No logo selected')
+        self._update_preview()
+
+    def _browse_audio(self):
+        fp, _ = QFileDialog.getOpenFileName(
+            self, 'Select audio / SFX file', '',
+            'Audio (*.mp3 *.wav *.m4a *.aac *.ogg *.flac)')
+        if fp:
+            self._audio_path = fp
+            self.audio_file_lbl.setText(os.path.basename(fp))
+            idx = self.audio_mode_combo.findData('file')
+            if idx >= 0:
+                self.audio_mode_combo.setCurrentIndex(idx)
+
+    def _clear_audio(self):
+        self._audio_path = ''
+        self.audio_file_lbl.setText('No audio file selected')
+
+    def _apply_preset(self, style_key):
+        if getattr(self, '_loading', False):
+            return
+        meta = INTRO_STYLES.get(str(style_key or 'neon').lower(), INTRO_STYLES['neon'])
+        self._loading = True
+        try:
+            self._colors['title'] = meta['title']
+            self._colors['accent'] = meta['accent']
+            self._colors['sub'] = meta['sub']
+            self._colors['shadow'] = meta.get('shadow', '#000000')
+            self._colors['bg1'] = meta['bg'][0]
+            self._colors['bg2'] = meta['bg'][1]
+            self._refresh_color_buttons()
+
+            bidx = self.bg_mode_combo.findData(meta.get('bg_mode', 'gradient'))
+            if bidx >= 0:
+                self.bg_mode_combo.setCurrentIndex(bidx)
+            aidx = self.anim_combo.findData(meta.get('animation', 'fade'))
+            if aidx >= 0:
+                self.anim_combo.setCurrentIndex(aidx)
+            vfx = meta.get('vfx', {})
+            for k, cb in self.vfx_checks.items():
+                cb.setChecked(bool(vfx.get(k, False)))
+            fxf = meta.get('fx_filters', {})
+            for k, cb in getattr(self, 'fx_filter_checks', {}).items():
+                cb.setChecked(bool(fxf.get(k, False)))
+            sidx = self.sfx_combo.findData(meta.get('sfx', 'none'))
+            if sidx >= 0:
+                self.sfx_combo.setCurrentIndex(sidx)
+        finally:
+            self._loading = False
+        self._update_preview()
+
+    def _collect_spec(self):
+        bg_mode = self.bg_mode_combo.currentData() or 'gradient'
+        img = ''
+        if bg_mode == 'media':
+            img = self._bg_image_path
+        elif bg_mode == 'timeline':
+            bg_mode = 'media'
+            try:
+                if self.app.timeline.clips:
+                    img = self.app.timeline.clips[0].file_path
+            except Exception:
+                img = ''
+        return {
+            'title': (self.title_edit.text() or '').strip(),
+            'subtitle': (self.subtitle_edit.text() or '').strip(),
+            'tagline': (self.tagline_edit.text() or '').strip(),
+            'style': self.style_combo.currentData() or 'neon',
+            'duration': float(self.duration_spin.value()),
+            'orientation': self.orientation_combo.currentData() or 'auto_pool',
+            'insert_mode': self.insert_combo.currentData() or 'prepend',
+            'animation': self.anim_combo.currentData() or 'fade',
+            'align': self.align_combo.currentData() or 'center',
+            'title_font': self.title_font_combo.currentData() or '',
+            'sub_font': self.sub_font_combo.currentData() or '',
+            'title_scale': self.title_scale_slider.value() / 100.0,
+            'sub_scale': self.sub_scale_slider.value() / 100.0,
+            'tagline_scale': self.tagline_scale_slider.value() / 100.0,
+            'outline_w': self.outline_slider.value(),
+            'text_y_offset': self.yoff_slider.value() / 100.0,
+            'color': self._colors['title'],
+            'sub_color': self._colors['sub'],
+            'accent': self._colors['accent'],
+            'shadow_color': self._colors['shadow'],
+            'bg_mode': bg_mode,
+            'bg_color1': self._colors['bg1'],
+            'bg_color2': self._colors['bg2'],
+            'bg_speed': self.bg_speed_slider.value() / 100.0,
+            'bg_blur': self.bg_blur_slider.value(),
+            'bg_dim': self.bg_dim_slider.value() / 100.0,
+            'ken_burns': self.ken_burns_cb.isChecked(),
+            'image': img,
+            'logo_path': self._logo_path,
+            'logo_pos': self.logo_pos_combo.currentData() or 'above',
+            'logo_scale': self.logo_scale_slider.value() / 100.0,
+            'vfx': {k: cb.isChecked() for k, cb in self.vfx_checks.items()},
+            'fx_filters': {k: cb.isChecked() for k, cb in getattr(self, 'fx_filter_checks', {}).items()},
+            'fx_intensity': int(self.fx_intensity_slider.value()) if hasattr(self, 'fx_intensity_slider') else 65,
+            'fx_crop_region': self.fx_crop_region_combo.currentData() if hasattr(self, 'fx_crop_region_combo') else 'full',
+            'fx_area_pct': int(self.fx_area_slider.value()) if hasattr(self, 'fx_area_slider') else 100,
+            'fx_crop_tb_pct': int(self.fx_crop_tb_slider.value()) if hasattr(self, 'fx_crop_tb_slider') else 0,
+            'fx_area_rect': list(self._fx_area_rect) if getattr(self, '_fx_area_rect', None) else None,
+            'audio_mode': self.audio_mode_combo.currentData() or 'none',
+            'sfx_preset': self.sfx_combo.currentData() or 'none',
+            'audio_path': self._audio_path,
+            'audio_volume_db': float(self.audio_vol_slider.value()),
+            'audio_offset': float(self.audio_offset_spin.value()),
+            'audio_fade_in': float(self.audio_fade_in_spin.value()),
+            'audio_fade_out': float(self.audio_fade_out_spin.value()),
+        }
+
+    def _apply_spec(self, spec):
+        spec = dict(spec or {})
+        self._loading = True
+        try:
+            self.title_edit.setText(str(spec.get('title') or ''))
+            self.subtitle_edit.setText(str(spec.get('subtitle') or ''))
+            self.tagline_edit.setText(str(spec.get('tagline') or ''))
+            self.duration_spin.setValue(max(1.0, min(30.0, float(spec.get('duration', 5.0) or 5.0))))
+            self._colors['title'] = fx_clean_color(spec.get('color'), '#ffffff')
+            self._colors['sub'] = fx_clean_color(spec.get('sub_color'), '#7df9ff')
+            self._colors['accent'] = fx_clean_color(spec.get('accent'), '#ff4fd8')
+            self._colors['shadow'] = fx_clean_color(spec.get('shadow_color'), '#000000')
+            self._colors['bg1'] = fx_clean_color(spec.get('bg_color1'), '#120018')
+            self._colors['bg2'] = fx_clean_color(spec.get('bg_color2'), '#00243a')
+            self._refresh_color_buttons()
+            for combo, val in (
+                (self.style_combo, spec.get('style')),
+                (self.orientation_combo, spec.get('orientation')),
+                (self.insert_combo, spec.get('insert_mode')),
+                (self.anim_combo, spec.get('animation')),
+                (self.align_combo, spec.get('align')),
+                (self.bg_mode_combo, spec.get('bg_mode')),
+                (self.logo_pos_combo, spec.get('logo_pos')),
+                (self.audio_mode_combo, spec.get('audio_mode')),
+                (self.sfx_combo, spec.get('sfx_preset')),
+            ):
+                if val is not None:
+                    combo.blockSignals(True)
+                    i = combo.findData(val)
+                    if i >= 0:
+                        combo.setCurrentIndex(i)
+                    combo.blockSignals(False)
+            for fcombo, fval in (
+                (self.title_font_combo, spec.get('title_font')),
+                (self.sub_font_combo, spec.get('sub_font')),
+            ):
+                if fval is not None:
+                    fcombo.blockSignals(True)
+                    fi = fcombo.findData(fval)
+                    if fi < 0 and fval and os.path.isfile(str(fval)):
+                        fcombo.addItem(os.path.splitext(os.path.basename(str(fval)))[0] + ' (custom)', str(fval))
+                        fi = fcombo.count() - 1
+                    if fi >= 0:
+                        fcombo.setCurrentIndex(fi)
+                    fcombo.blockSignals(False)
+            self.title_scale_slider.setValue(int(float(spec.get('title_scale', 1.0) or 1.0) * 100))
+            self.sub_scale_slider.setValue(int(float(spec.get('sub_scale', 1.0) or 1.0) * 100))
+            self.tagline_scale_slider.setValue(int(float(spec.get('tagline_scale', 1.0) or 1.0) * 100))
+            self.outline_slider.setValue(int(spec.get('outline_w', 3) if spec.get('outline_w') is not None else 3))
+            self.yoff_slider.setValue(int(float(spec.get('text_y_offset', 0.0) or 0.0) * 100))
+            self.bg_speed_slider.setValue(int(float(spec.get('bg_speed', 0.04) or 0.04) * 100))
+            self.bg_blur_slider.setValue(int(spec.get('bg_blur', 18) if spec.get('bg_blur') is not None else 18))
+            self.bg_dim_slider.setValue(int(float(spec.get('bg_dim', 0.25) or 0.25) * 100))
+            self.ken_burns_cb.setChecked(bool(spec.get('ken_burns', False)))
+            self._bg_image_path = str(spec.get('image') or '')
+            self.bg_file_lbl.setText(os.path.basename(self._bg_image_path) if self._bg_image_path else 'No custom file selected')
+            self._logo_path = str(spec.get('logo_path') or '')
+            self.logo_lbl.setText(os.path.basename(self._logo_path) if self._logo_path else 'No logo selected')
+            self.logo_scale_slider.setValue(int(float(spec.get('logo_scale', 0.18) or 0.18) * 100))
+            vfx = spec.get('vfx') or {}
+            for k, cb in self.vfx_checks.items():
+                cb.setChecked(bool(vfx.get(k, False)))
+            fxf = spec.get('fx_filters') or {}
+            for k, cb in getattr(self, 'fx_filter_checks', {}).items():
+                cb.setChecked(bool(fxf.get(k, False)))
+            if hasattr(self, 'fx_intensity_slider'):
+                self.fx_intensity_slider.setValue(int(spec.get('fx_intensity', 65) or 65))
+            if hasattr(self, 'fx_crop_region_combo') and spec.get('fx_crop_region') is not None:
+                self.fx_crop_region_combo.blockSignals(True)
+                _ci = self.fx_crop_region_combo.findData(spec.get('fx_crop_region'))
+                if _ci >= 0:
+                    self.fx_crop_region_combo.setCurrentIndex(_ci)
+                self.fx_crop_region_combo.blockSignals(False)
+            if hasattr(self, 'fx_area_slider'):
+                self.fx_area_slider.setValue(int(spec.get('fx_area_pct', 100) if spec.get('fx_area_pct') is not None else 100))
+            if hasattr(self, 'fx_crop_tb_slider'):
+                self.fx_crop_tb_slider.setValue(int(spec.get('fx_crop_tb_pct', 0) if spec.get('fx_crop_tb_pct') is not None else 0))
+            _r = spec.get('fx_area_rect')
+            self._fx_area_rect = list(_r) if (isinstance(_r, (list, tuple)) and len(_r) == 4) else None
+            self._audio_path = str(spec.get('audio_path') or '')
+            self.audio_file_lbl.setText(os.path.basename(self._audio_path) if self._audio_path else 'No audio file selected')
+            self.audio_vol_slider.setValue(int(spec.get('audio_volume_db', -2)))
+            self.audio_offset_spin.setValue(float(spec.get('audio_offset', 0.0) or 0.0))
+            self.audio_fade_in_spin.setValue(float(spec.get('audio_fade_in', 0.08) or 0.08))
+            self.audio_fade_out_spin.setValue(float(spec.get('audio_fade_out', 0.6) or 0.6))
+        finally:
+            self._loading = False
+        self._update_preview()
+
+    def _refresh_templates_list(self):
+        self._templates = load_intro_templates()
+        self.tpl_list.clear()
+        for t in self._templates:
+            self.tpl_list.addItem(t.get('name', 'Template'))
+
+    def _save_template(self):
+        name, ok = QInputDialog.getText(self, 'Save Intro Template', 'Template name:')
+        if not ok or not str(name).strip():
+            return
+        try:
+            save_intro_template(name.strip(), self._collect_spec())
+            self._refresh_templates_list()
+        except Exception as exc:
+            QMessageBox.warning(self, 'Template', 'Could not save template: %s' % exc)
+
+    def _load_template(self):
+        row = self.tpl_list.currentRow()
+        if 0 <= row < len(self._templates):
+            self._apply_spec(self._templates[row])
+
+    def _delete_template(self):
+        row = self.tpl_list.currentRow()
+        if 0 <= row < len(self._templates):
+            delete_intro_template(self._templates[row].get('_path'))
+            self._refresh_templates_list()
+
+    def _update_preview(self):
+        if self._loading:
+            return
+        spec = self._collect_spec()
+        self.preview.set_spec(spec)
+        dur = max(1.0, float(spec.get('duration', 5.0)))
+        self.scrub.setMaximum(max(100, int(dur * 100)))
+        self.time_lbl.setText('%.1fs / %.1fs' % (self._preview_t, dur))
+
+    def _on_duration_changed(self):
+        dur = max(1.0, float(self.duration_spin.value()))
+        self._preview_t = min(self._preview_t, dur)
+        self._update_preview()
+
+    def _on_scrub(self, val):
+        self._preview_t = val / 100.0
+        self.preview.set_time(self._preview_t)
+        self.time_lbl.setText('%.1fs / %.1fs' % (self._preview_t, float(self.duration_spin.value())))
+
+    def _toggle_play(self):
+        self._playing = not self._playing
+        if self._playing:
+            if self._preview_t >= float(self.duration_spin.value()) - 0.05:
+                self._preview_t = 0.0
+            self.play_btn.setText('❚❚ Pause')
+            self._play_timer.start()
+        else:
+            self.play_btn.setText('▶ Play')
+            self._play_timer.stop()
+
+    def _tick_preview(self):
+        dur = float(self.duration_spin.value())
+        self._preview_t += 0.04
+        if self._preview_t >= dur:
+            self._preview_t = 0.0
+        self.scrub.blockSignals(True)
+        self.scrub.setValue(int(self._preview_t * 100))
+        self.scrub.blockSignals(False)
+        self.preview.set_time(self._preview_t)
+        self.time_lbl.setText('%.1fs / %.1fs' % (self._preview_t, dur))
+
+    def _preview_audio(self):
+        self._stop_audio_preview()
+        mode = self.audio_mode_combo.currentData() or 'none'
+        dur = min(10.0, float(self.duration_spin.value()))
+        if mode == 'none':
+            return
+        if mode == 'file':
+            play_path = self._audio_path
+            if not (play_path and os.path.isfile(play_path)):
+                QMessageBox.information(self, 'Audio', 'Pick an audio file first.')
+                return
+        else:
+            fd, tmp = tempfile.mkstemp(prefix='fep_sfx_prev_', suffix='.wav')
+            os.close(fd)
+            ok, msg = render_intro_sfx_preview(
+                self.sfx_combo.currentData() or 'whoosh_boom', dur, tmp,
+                volume_db=float(self.audio_vol_slider.value()),
+                offset_sec=float(self.audio_offset_spin.value()))
+            if not ok:
+                QMessageBox.warning(self, 'SFX Preview', str(msg))
+                return
+            self._sfx_tmp = tmp
+            play_path = tmp
+        try:
+            from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+            pl = QMediaPlayer(self)
+            out = QAudioOutput(self)
+            pl.setAudioOutput(out)
+            pl.setSource(QUrl.fromLocalFile(play_path))
+            pl.play()
+            self._sfx_player = pl
+            self._sfx_output = out
+        except Exception as exc:
+            QMessageBox.warning(self, 'Audio Preview', 'Could not play preview: %s' % exc)
+
+    def _stop_audio_preview(self):
+        try:
+            if self._sfx_player is not None:
+                self._sfx_player.stop()
+        except Exception:
+            pass
+        self._sfx_player = None
+        self._sfx_output = None
+        if self._sfx_tmp and os.path.isfile(self._sfx_tmp):
+            try:
+                os.remove(self._sfx_tmp)
+            except Exception:
+                pass
+        self._sfx_tmp = None
+
+    def closeEvent(self, event):
+        self._play_timer.stop()
+        self._stop_audio_preview()
+        super().closeEvent(event)
+
+    def reject(self):
+        self._play_timer.stop()
+        self._stop_audio_preview()
+        super().reject()
+
+    def _on_orientation_changed(self):
+        try:
+            ori = self.orientation_combo.currentData() or 'auto_pool'
+            w, h = self.app._resolve_intro_canvas_size(ori)
+            self.preview.set_aspect(w, h)
+        except Exception:
+            pass
+        self._refresh_info()
+        self._update_preview()
+
+    def _toggle_fx_drag_mode(self, checked):
+        if checked and self._fx_area_rect is None:
+            self._fx_area_rect = [0.10, 0.12, 0.80, 0.76]
+        self.preview.set_fx_edit_mode(checked)
+        self._update_preview()
+
+    def _on_fx_area_dragged(self, rect):
+        self._fx_area_rect = list(rect) if rect else None
+
+    def _reset_fx_area_full(self):
+        self._fx_area_rect = None
+        if hasattr(self, 'fx_drag_btn'):
+            self.fx_drag_btn.setChecked(False)
+        if hasattr(self, 'fx_crop_region_combo'):
+            self.fx_crop_region_combo.setCurrentIndex(0)
+        if hasattr(self, 'fx_area_slider'):
+            self.fx_area_slider.setValue(100)
+        if hasattr(self, 'fx_crop_tb_slider'):
+            self.fx_crop_tb_slider.setValue(0)
+        self.preview.set_fx_edit_mode(False)
+        self._update_preview()
+
+    def _refresh_info(self):
+        try:
+            ori = self.orientation_combo.currentData() or 'auto_pool' if hasattr(self, 'orientation_combo') else 'auto_pool'
+            w, h = self.app._resolve_intro_canvas_size(ori)
+            fps = float(self.app.get_settings().get('timeline_fps', 60.0) or getattr(self.app, '_auto_source_fps', 60.0) or 60.0)
+            mode_lbl = 'Vertical' if h > w else ('Square' if w == h else 'Landscape')
+            self.info.setText('Renders %s at %dx%d @ %g fps into %s' % (mode_lbl, w, h, fps, intro_output_dir()))
+        except Exception:
+            self.info.setText('Renders a local MP4 with FFmpeg.')
+
+    def _create(self):
+        spec = self._collect_spec()
+        if not spec['title']:
+            QMessageBox.warning(self, 'Intro Studio', 'Give the intro a title first.')
+            return
+        try:
+            w, h = self.app._resolve_intro_canvas_size(spec.get('orientation', 'auto_pool'))
+            spec['width'] = int(w)
+            spec['height'] = int(h)
+        except Exception:
+            pass
+        self._play_timer.stop()
+        self._stop_audio_preview()
+        if self.app.create_intro_from_spec(spec) is not None:
+            self.accept()
+
+
+class FXStudioDialog(QDialog):
+    """Layer stack manager: presets, colours, intensity and time ranges."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.setWindowTitle('FX Studio - layered video filters')
+        self.setMinimumSize(820, 560)
+        self.setStyleSheet("QDialog { background: #0f0f14; } QLabel { color: #e8e8ef; }")
+        self._color = '#ff69b4'
+        self._color2 = '#7df9ff'
+        self._area = None
+        self._area_dirty = False
+        self._custom = self._load_custom_presets()
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(10)
+        head = QLabel('🎨 FX Studio')
+        head.setStyleSheet('font-size: 18px; font-weight: 800; color: #7df9ff;')
+        root.addWidget(head)
+        hint = QLabel('Layers apply to the whole video unless you give them a time range. '
+                      'Sparkle is a background twinkle: stars breathe in place and never cross '
+                      'the frame, and they stay off detected faces. Pick Shooting stars when you '
+                      'want streaks; pair either with Soft tint for a faint colour wash. '
+                      'Drag glow on player puts the pink patch and its stars anywhere you '
+                      'want, and Pink glow sets how strong that pink is. '
+                      'FX exports use CPU compositing, so they are slower than Turbo. Save one effect or a whole '
+                      'stack as your own preset.')
+        hint.setWordWrap(True)
+        hint.setStyleSheet('color: rgba(255,255,255,0.55); font-size: 11px;')
+        root.addWidget(hint)
+
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        left = QVBoxLayout()
+        left.setSpacing(6)
+        self.list = QListWidget()
+        self.list.setMinimumWidth(300)
+        self.list.setStyleSheet('QListWidget { background: #0a0a0e; border: 1px solid rgba(255,255,255,0.09); '
+                                'border-radius: 8px; padding: 4px; color: #e8e8ef; font-size: 13px; }')
+        self.list.currentRowChanged.connect(self._load_selected)
+        left.addWidget(self.list, stretch=1)
+        lrow = QHBoxLayout()
+        add_btn = QPushButton('+ Add layer')
+        add_btn.setMinimumHeight(34)
+        add_btn.clicked.connect(self._add_layer)
+        upd_btn = QPushButton('Update')
+        upd_btn.setMinimumHeight(34)
+        upd_btn.clicked.connect(self._update_layer)
+        del_btn = QPushButton('Remove')
+        del_btn.setMinimumHeight(34)
+        del_btn.clicked.connect(self._remove_layer)
+        lrow.addWidget(add_btn)
+        lrow.addWidget(upd_btn)
+        lrow.addWidget(del_btn)
+        left.addLayout(lrow)
+        clr_btn = QPushButton('Clear all layers')
+        clr_btn.setMinimumHeight(30)
+        clr_btn.clicked.connect(self._clear_layers)
+        left.addWidget(clr_btn)
+        body.addLayout(left, stretch=1)
+
+        right = QVBoxLayout()
+        right.setSpacing(8)
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.preset_combo = QComboBox()
+        self.preset_combo.currentIndexChanged.connect(self._preset_changed)
+        self.color_btn = QPushButton('#ff69b4')
+        self.color_btn.setMinimumHeight(30)
+        self.color_btn.clicked.connect(lambda: self._pick_color(0))
+        self.color2_btn = QPushButton('#7df9ff')
+        self.color2_btn.setMinimumHeight(30)
+        self.color2_btn.clicked.connect(lambda: self._pick_color(1))
+        form.addRow('Effect:', self.preset_combo)
+        form.addRow('Color:', self.color_btn)
+        form.addRow('Color 2:', self.color2_btn)
+        right.addLayout(form)
+
+        inten_row = QHBoxLayout()
+        inten_row.addWidget(QLabel('Intensity'))
+        self.inten_slider = QSlider(Qt.Orientation.Horizontal)
+        self.inten_slider.setRange(0, 100)
+        self.inten_slider.setValue(60)
+        self.inten_val = QLabel('60%')
+        self.inten_val.setMinimumWidth(42)
+        self.inten_slider.valueChanged.connect(lambda v: self.inten_val.setText('%d%%' % v))
+        inten_row.addWidget(self.inten_slider, stretch=1)
+        inten_row.addWidget(self.inten_val)
+        right.addLayout(inten_row)
+
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(QLabel('Motion speed'))
+        self.speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.speed_slider.setRange(0, 100)
+        self.speed_slider.setValue(50)
+        speed_row.addWidget(self.speed_slider, stretch=1)
+        right.addLayout(speed_row)
+
+        pink_row = QHBoxLayout()
+        pink_row.addWidget(QLabel('Pink glow'))
+        self.pink_slider = QSlider(Qt.Orientation.Horizontal)
+        self.pink_slider.setRange(0, 100)
+        self.pink_slider.setValue(35)
+        self.pink_slider.setToolTip(
+            'How strong the pink wash behind the stars is. 0 leaves only the stars.')
+        self.pink_val = QLabel('35%')
+        self.pink_val.setMinimumWidth(42)
+        self.pink_slider.valueChanged.connect(
+            lambda v: self.pink_val.setText('%d%%' % v))
+        pink_row.addWidget(self.pink_slider, stretch=1)
+        pink_row.addWidget(self.pink_val)
+        right.addLayout(pink_row)
+
+        area_row = QHBoxLayout()
+        area_row.addWidget(QLabel('Glow area'))
+        self.area_slider = QSlider(Qt.Orientation.Horizontal)
+        self.area_slider.setRange(20, 100)
+        self.area_slider.setValue(100)
+        self.area_slider.setToolTip(
+            'Size of the glow patch as a share of the frame. 100% fills the frame.')
+        self.area_val = QLabel('full')
+        self.area_val.setMinimumWidth(42)
+        self.area_slider.valueChanged.connect(self._area_size_changed)
+        self._live_timer = QTimer(self)
+        self._live_timer.setSingleShot(True)
+        self._live_timer.setInterval(90)
+        self._live_timer.timeout.connect(self._apply_live)
+        for _live_slider in (self.pink_slider, self.area_slider,
+                             self.inten_slider, self.speed_slider):
+            _live_slider.valueChanged.connect(self._queue_live)
+            # Apply once when the drag ends instead of rebuilding libmpv's
+            # whole filter chain on every tick. Mid-drag rebuilds were what
+            # made a slider move feel like a freeze.
+            _live_slider.sliderReleased.connect(self._apply_live)
+        area_row.addWidget(self.area_slider, stretch=1)
+        area_row.addWidget(self.area_val)
+        right.addLayout(area_row)
+
+        move_row = QHBoxLayout()
+        self.move_btn = QPushButton('Drag glow on player')
+        self.move_btn.setMinimumHeight(30)
+        self.move_btn.setToolTip(
+            'Move the glow, or drag its corner/edge handles to resize it.')
+        self.move_btn.clicked.connect(self._drag_on_player)
+        self.fill_btn = QPushButton('Fill frame')
+        self.fill_btn.setMinimumHeight(30)
+        self.fill_btn.setToolTip('Make the glow cover the whole frame again.')
+        self.fill_btn.clicked.connect(lambda: self.area_slider.setValue(100))
+        move_row.addWidget(self.move_btn)
+        move_row.addWidget(self.fill_btn)
+        right.addLayout(move_row)
+
+        cut_row = QHBoxLayout()
+        self.cut_btn = QPushButton('Cut out on player')
+        self.cut_btn.setMinimumHeight(30)
+        self.cut_btn.setToolTip(
+            'Drag a box over a face, hands or anything the sparkle must not '
+            'cover. The effect stays everywhere else.')
+        self.cut_btn.clicked.connect(self._cutout_on_player)
+        self.undo_cut_btn = QPushButton('Undo last cut-out')
+        self.undo_cut_btn.setMinimumHeight(30)
+        self.undo_cut_btn.setToolTip('Remove the most recent cut-out and keep the rest.')
+        self.undo_cut_btn.clicked.connect(self._undo_last_cut)
+        self.clear_cuts_btn = QPushButton('Clear cut-outs')
+        self.clear_cuts_btn.setMinimumHeight(30)
+        self.clear_cuts_btn.setToolTip('Remove every manual cut-out from this layer.')
+        self.clear_cuts_btn.clicked.connect(self._clear_cuts)
+        right.addWidget(self.cut_btn)
+        cut_row.addWidget(self.undo_cut_btn)
+        cut_row.addWidget(self.clear_cuts_btn)
+        right.addLayout(cut_row)
+        self.holes_val = QLabel('No cut-outs')
+        self.holes_val.setWordWrap(True)
+        self.holes_val.setStyleSheet('color: rgba(255,255,255,0.55); font-size: 10px;')
+        right.addWidget(self.holes_val)
+        self.motion_hint = QLabel(
+            'Stars drift and twinkle during playback; pausing freezes the '
+            'frame exactly where it is.')
+        self.motion_hint.setWordWrap(True)
+        self.motion_hint.setStyleSheet('color: rgba(255,255,255,0.42); font-size: 10px;')
+        right.addWidget(self.motion_hint)
+
+        self.faces_check = QCheckBox('Keep sparkles off faces')
+        self.faces_check.setChecked(True)
+        self.faces_check.setToolTip(
+            'Detect faces in the footage and leave the starfield off them, '
+            'in the preview and the export.')
+        self.faces_check.toggled.connect(self._queue_live)
+        right.addWidget(self.faces_check)
+
+        self.bg_only_check = QCheckBox('Background effect (frame edges & behind subject)')
+        self.bg_only_check.setChecked(True)
+        self.bg_only_check.setToolTip(
+            'Keeps the sparkle/shooting stars & pink aura focused on the background and outer edges.')
+        self.bg_only_check.toggled.connect(self._queue_live)
+        right.addWidget(self.bg_only_check)
+        self.face_hint = QLabel('')
+        self.face_hint.setWordWrap(True)
+        self.face_hint.setStyleSheet('color: rgba(255,255,255,0.42); font-size: 10px;')
+        right.addWidget(self.face_hint)
+        def _sync_opencv_btn():
+            try:
+                _cv_ok = fx_face_available()
+            except Exception:
+                _cv_ok = False
+            if _cv_ok:
+                self.install_opencv_btn.setText('✓ Face Detection Ready (OpenCV)')
+                self.install_opencv_btn.setEnabled(False)
+                self.install_opencv_btn.setStyleSheet(
+                    'QPushButton { background: rgba(0,255,136,0.10); color: #00ff88;'
+                    ' border: 1px solid rgba(0,255,136,0.35); border-radius: 6px;'
+                    ' padding: 5px 10px; font-size: 10px; font-weight: 700; }'
+                )
+            else:
+                self.install_opencv_btn.setText('Auto-Install Face Detection (OpenCV)')
+                self.install_opencv_btn.setEnabled(True)
+                self.install_opencv_btn.setStyleSheet(
+                    'QPushButton { background: rgba(34,211,238,0.16); color: #22d3ee;'
+                    ' border: 1px solid rgba(34,211,238,0.55); border-radius: 6px;'
+                    ' padding: 5px 10px; font-size: 10px; font-weight: 700; }'
+                    'QPushButton:hover { background: rgba(34,211,238,0.30); color: #ffffff; }'
+                )
+            self.install_opencv_btn.setVisible(True)
+        self._sync_opencv_btn = _sync_opencv_btn
+
+        self.install_opencv_btn = QPushButton('Auto-Install Face Detection (OpenCV)')
+        self.install_opencv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.install_opencv_btn.clicked.connect(
+            lambda: _fep_install_opencv_headless(self, on_done=lambda _ok, _m: self._sync_opencv_btn())
+        )
+        _sync_opencv_btn()
+        right.addWidget(self.install_opencv_btn)
+
+        self.whole_check = QCheckBox('Whole video')
+        self.whole_check.setChecked(True)
+        self.whole_check.toggled.connect(self._whole_toggled)
+        self.whole_check.toggled.connect(self._queue_live)
+        right.addWidget(self.whole_check)
+        def _make_tc_spin(max_val, suffix, acc_name, tooltip):
+            sb = QSpinBox()
+            sb.setRange(0, max_val)
+            sb.setSuffix(suffix)
+            sb.setAccessibleName(acc_name)
+            sb.setToolTip(tooltip)
+            sb.setMinimumWidth(68)
+            sb.setEnabled(False)
+            sb.valueChanged.connect(self._queue_live)
+            return sb
+
+        start_row = QHBoxLayout()
+        start_lbl = QLabel('Start:')
+        start_lbl.setMinimumWidth(38)
+        start_row.addWidget(start_lbl)
+        self.start_h = _make_tc_spin(99, ' h', 'FX Start Hours', 'Start hours (0-99)')
+        self.start_m = _make_tc_spin(59, ' m', 'FX Start Minutes', 'Start minutes (0-59)')
+        self.start_s = _make_tc_spin(59, ' s', 'FX Start Seconds', 'Start seconds (0-59)')
+        self.start_ms = _make_tc_spin(999, ' ms', 'FX Start Milliseconds', 'Start milliseconds (0-999)')
+        for _w in (self.start_h, self.start_m, self.start_s, self.start_ms):
+            start_row.addWidget(_w, stretch=1)
+        right.addLayout(start_row)
+
+        end_row = QHBoxLayout()
+        end_lbl = QLabel('End:')
+        end_lbl.setMinimumWidth(38)
+        end_row.addWidget(end_lbl)
+        self.end_h = _make_tc_spin(99, ' h', 'FX End Hours', 'End hours (0-99)')
+        self.end_m = _make_tc_spin(59, ' m', 'FX End Minutes', 'End minutes (0-59)')
+        self.end_s = _make_tc_spin(59, ' s', 'FX End Seconds', 'End seconds (0-59)')
+        self.end_ms = _make_tc_spin(999, ' ms', 'FX End Milliseconds', 'End milliseconds (0-999)')
+        for _w in (self.end_h, self.end_m, self.end_s, self.end_ms):
+            end_row.addWidget(_w, stretch=1)
+        right.addLayout(end_row)
+
+        # Keep tab order intuitive: Start h -> m -> s -> ms -> End h -> m -> s -> ms
+        self._range_spins = (
+            self.start_h, self.start_m, self.start_s, self.start_ms,
+            self.end_h, self.end_m, self.end_s, self.end_ms,
+        )
+        for _a, _b in zip(self._range_spins, self._range_spins[1:]):
+            self.setTabOrder(_a, _b)
+        self.range_hint = QLabel('')
+        self.range_hint.setStyleSheet('color: rgba(255,255,255,0.4); font-size: 10px;')
+        right.addWidget(self.range_hint)
+        try:
+            tl = float(self.app.timeline.get_timeline_duration() or 0)
+            self.range_hint.setText('Timeline length: %s' % format_timecode_short(tl))
+        except Exception:
+            pass
+
+        right.addStretch(1)
+        preset_row = QHBoxLayout()
+        save_preset = QPushButton('Save effect as preset')
+        save_preset.setMinimumHeight(32)
+        save_preset.clicked.connect(self._save_custom_preset)
+        save_stack = QPushButton('Save stack as preset')
+        save_stack.setMinimumHeight(32)
+        save_stack.clicked.connect(self._save_stack_preset)
+        del_preset = QPushButton('Delete preset')
+        del_preset.setMinimumHeight(32)
+        del_preset.clicked.connect(self._delete_custom_preset)
+        preset_row.addWidget(save_preset)
+        preset_row.addWidget(save_stack)
+        preset_row.addWidget(del_preset)
+        right.addLayout(preset_row)
+        self.save_preset_btn = save_preset
+        self.preset_hint = QLabel('')
+        self.preset_hint.setWordWrap(True)
+        self.preset_hint.setStyleSheet('color: rgba(255,255,255,0.45); font-size: 10px;')
+        right.addWidget(self.preset_hint)
+        close_btn = QPushButton('Close')
+        close_btn.setMinimumHeight(40)
+        close_btn.setStyleSheet('font-size: 14px; font-weight: 700; background: #00ff88; color: black; border-radius: 8px;')
+        close_btn.clicked.connect(self.accept)
+        right.addWidget(close_btn)
+        body.addLayout(right, stretch=1)
+        root.addLayout(body)
+
+        self._rebuild_preset_combo()
+        self._refresh_list()
+        self._preset_changed()
+
+    # ---- custom preset storage ----
+    def _load_custom_presets(self):
+        try:
+            raw = self.app.app_settings.value('fx_custom_presets', '[]')
+            if isinstance(raw, str):
+                raw = json.loads(raw or '[]')
+            return [p for p in (raw or []) if isinstance(p, dict) and p.get('name')]
+        except Exception:
+            return []
+
+    def _store_custom_presets(self):
+        try:
+            self.app.app_settings.setValue('fx_custom_presets', json.dumps(self._custom))
+        except Exception:
+            pass
+
+    def _rebuild_preset_combo(self):
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        # PyQt's findData is unreliable with tuple userData (returns -1 even
+        # for a stored tuple), so keep a plain string key in the combo.
+        for key, meta in VIDEO_FX_PRESETS.items():
+            self.preset_combo.addItem(meta['label'], 'builtin:' + key)
+        for p in self._custom:
+            self.preset_combo.addItem('Custom: %s' % p['name'], 'custom:' + p['name'])
+        self.preset_combo.blockSignals(False)
+
+    def _current_preset(self):
+        data = self.preset_combo.currentData()
+        if isinstance(data, str):
+            kind, _, key = data.partition(':')
+            if kind in ('builtin', 'custom') and key:
+                return kind, key
+        return ('builtin', 'tint')
+
+    def _preset_changed(self):
+        kind, key = self._current_preset()
+        meta = VIDEO_FX_PRESETS.get(key) if kind == 'builtin' else None
+        is_stack = False
+        if kind == 'custom':
+            p = next((x for x in self._custom if x.get('name') == key), None)
+            if p:
+                is_stack = bool(p.get('layers'))
+                if is_stack:
+                    self.preset_hint.setText('Stack preset (%d layers): "+ Add layer" adds them all at the chosen time range.'
+                                             % len(p['layers']))
+                else:
+                    self.preset_hint.setText('Custom effect preset: "+ Add layer" adds one layer.')
+                self._color = fx_clean_color(p.get('color'), self._color)
+                self._color2 = fx_clean_color(p.get('color2'), self._color2)
+                try:
+                    self.inten_slider.setValue(int(p.get('intensity', 60)))
+                    self.speed_slider.setValue(int(p.get('speed', 50)))
+                except Exception:
+                    pass
+            else:
+                self.preset_hint.setText('')
+        else:
+            self.preset_hint.setText('')
+        if meta:
+            self.color_btn.setVisible(bool(meta['color']))
+            self.color2_btn.setVisible(bool(meta['color2']))
+        else:
+            self.color_btn.setVisible(True)
+            self.color2_btn.setVisible(True)
+        if is_stack:
+            # A stack carries its own colours and intensities.
+            self.color_btn.setEnabled(False)
+            self.color2_btn.setEnabled(False)
+            self.inten_slider.setEnabled(False)
+            self.speed_slider.setEnabled(False)
+        else:
+            self.color_btn.setEnabled(True)
+            self.color2_btn.setEnabled(True)
+            self.inten_slider.setEnabled(True)
+            self.speed_slider.setEnabled(bool(meta['animated']) if meta else True)
+        if hasattr(self, 'save_preset_btn'):
+            self.save_preset_btn.setEnabled(not is_stack)
+        self._paint_color_buttons()
+        try:
+            sparkle_ok = (kind == 'builtin' and key in ('sparkle', 'shooting'))
+            if kind == 'custom':
+                p = next((x for x in self._custom if x.get('name') == key), None)
+                if p:
+                    sparkle_ok = bool(
+                        p.get('preset') in ('sparkle', 'shooting')
+                        or any((l or {}).get('preset') in ('sparkle', 'shooting')
+                               for l in (p.get('layers') or [])))
+            for _wdg in (getattr(self, 'pink_slider', None),
+                         getattr(self, 'pink_val', None),
+                         getattr(self, 'area_slider', None),
+                         getattr(self, 'area_val', None),
+                         getattr(self, 'move_btn', None),
+                         getattr(self, 'fill_btn', None),
+                         getattr(self, 'cut_btn', None),
+                         getattr(self, 'undo_cut_btn', None),
+                         getattr(self, 'clear_cuts_btn', None),
+                         getattr(self, 'holes_val', None)):
+                if _wdg is not None:
+                    _wdg.setEnabled(bool(sparkle_ok))
+            if hasattr(self, 'holes_val'):
+                self.holes_val.setVisible(bool(sparkle_ok))
+                self.motion_hint.setVisible(bool(sparkle_ok))
+            if hasattr(self, 'undo_cut_btn'):
+                self.undo_cut_btn.setEnabled(
+                    bool(sparkle_ok and getattr(self, '_holes', [])))
+            if hasattr(self, 'faces_check'):
+                _ready = fx_face_available()
+                self.faces_check.setEnabled(sparkle_ok and _ready)
+                _face_note = None
+                if sparkle_ok and _ready:
+                    _boxes, _cached = 0, False
+                    try:
+                        for _p, _st, _sp, _off in self.app._fx_face_spans_preview():
+                            with _FACE_LOCK:
+                                _hit = _FACE_TRACK_CACHE.get(
+                                    fx_face_cache_key(_p, _st, _sp))
+                            if _hit is not None:
+                                _cached = True
+                                _boxes += len(_hit[0])
+                    except Exception:
+                        _cached, _boxes = False, 0
+                    if _cached:
+                        _face_note = (
+                            'Face protection: %d face area(s) tracked, stars '
+                            'stay off them.' % _boxes if _boxes else
+                            'Face protection: no faces found in this clip - '
+                            'stars may touch faces.')
+                self.face_hint.setText(
+                    (_face_note or
+                     'Face detection: ready (OpenCV). It scans when you '
+                     'preview or export.' if _ready else
+                     'Face detection needs opencv-python-headless: click '
+                     'Auto-Install below or stars will sit on faces.')
+                    if sparkle_ok else '')
+                if hasattr(self, '_sync_opencv_btn'):
+                    self._sync_opencv_btn()
+        except Exception:
+            pass
+
+    def _paint_color_buttons(self):
+        self.color_btn.setText(self._color)
+        self.color_btn.setStyleSheet('background: %s; color: %s; font-weight: 700; border-radius: 6px;' %
+                                     (self._color, '#000000' if fx_hex_to_rgb(self._color)[0] > 150 else '#ffffff'))
+        self.color2_btn.setText(self._color2)
+        self.color2_btn.setStyleSheet('background: %s; color: %s; font-weight: 700; border-radius: 6px;' %
+                                      (self._color2, '#000000' if fx_hex_to_rgb(self._color2)[0] > 150 else '#ffffff'))
+
+    def _pick_color(self, which):
+        cur = QColor(self._color if which == 0 else self._color2)
+        col = QColorDialog.getColor(cur, self, 'Pick a color')
+        if col.isValid():
+            if which == 0:
+                self._color = col.name()
+            else:
+                self._color2 = col.name()
+            self._paint_color_buttons()
+            self._apply_live()
+
+    def _set_range_spinboxes(self, prefix, total_seconds):
+        total_ms = max(0, int(round(float(total_seconds or 0.0) * 1000.0)))
+        h = total_ms // 3600000
+        rem = total_ms % 3600000
+        m = rem // 60000
+        rem %= 60000
+        s = rem // 1000
+        ms = rem % 1000
+        h = min(99, h)
+        for suffix, val in (('h', h), ('m', m), ('s', s), ('ms', ms)):
+            w = getattr(self, f'{prefix}_{suffix}', None)
+            if w is not None:
+                w.blockSignals(True)
+                w.setValue(val)
+                w.blockSignals(False)
+
+    def _get_range_seconds(self, prefix):
+        h = int(getattr(self, f'{prefix}_h').value())
+        m = int(getattr(self, f'{prefix}_m').value())
+        s = int(getattr(self, f'{prefix}_s').value())
+        ms = int(getattr(self, f'{prefix}_ms').value())
+        return h * 3600.0 + m * 60.0 + s + (ms / 1000.0)
+
+    def _whole_toggled(self, on):
+        for w in getattr(self, '_range_spins', ()):
+            w.setEnabled(not on)
+        if not on and self._get_range_seconds('end') <= 0.0:
+            try:
+                tl = float(self.app.timeline.get_timeline_duration() or 0.0)
+                if tl > 0.0:
+                    self._set_range_spinboxes('end', tl)
+            except Exception:
+                pass
+
+    # ---- layer list ----
+    def _refresh_list(self, select_id=None):
+        self.list.blockSignals(True)
+        self.list.clear()
+        for layer in (self.app.fx_layers or []):
+            label = '%s  [%s]' % (layer.get('name', 'FX'), fx_layer_range_text(layer))
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, layer.get('id'))
+            try:
+                _bg = fx_clean_color(layer.get('color'), '#2a2a35') if layer.get('color') else '#2a2a35'
+                _r, _g, _b = fx_hex_to_rgb(_bg, (42, 42, 53))
+                _fg = '#101014' if (0.299 * _r + 0.587 * _g + 0.114 * _b) > 150 else '#ffffff'
+                item.setBackground(QBrush(QColor(_bg)))
+                item.setForeground(QBrush(QColor(_fg)))
+            except Exception:
+                pass
+            self.list.addItem(item)
+        self.list.blockSignals(False)
+        if select_id:
+            for i in range(self.list.count()):
+                if self.list.item(i).data(Qt.ItemDataRole.UserRole) == select_id:
+                    self.list.setCurrentRow(i)
+                    break
+        if self.list.count() and self.list.currentRow() < 0:
+            # Filling the list blocks signals, so without this the panel opens
+            # with nothing selected: Pink glow, Glow area and 'Drag glow on
+            # player' stay greyed out and show defaults instead of the layer.
+            self.list.setCurrentRow(0)
+        self._load_selected(self.list.currentRow())
+
+    def _selected_layer(self):
+        row = self.list.currentRow()
+        if row < 0:
+            return None
+        lid = self.list.item(row).data(Qt.ItemDataRole.UserRole)
+        for layer in (self.app.fx_layers or []):
+            if str(layer.get('id')) == str(lid):
+                return layer
+        return None
+
+    def _load_selected(self, row):
+        layer = self._selected_layer()
+        if not layer:
+            return
+        kind, key = self._current_preset()
+        idx = self.preset_combo.findData('builtin:' + str(layer.get('preset') or ''))
+        if idx >= 0:
+            self.preset_combo.blockSignals(True)
+            self.preset_combo.setCurrentIndex(idx)
+            self.preset_combo.blockSignals(False)
+        self._color = fx_clean_color(layer.get('color'), self._color)
+        self._color2 = fx_clean_color(layer.get('color2'), self._color2)
+        self._paint_color_buttons()
+        try:
+            # Blocked: loading a layer must not queue a live write that
+            # rebuilds the preview graph and rewinds its animation.
+            for _s, _v in ((self.inten_slider, layer.get('intensity', 60)),
+                           (self.speed_slider, layer.get('speed', 50))):
+                _s.blockSignals(True)
+                try:
+                    _s.setValue(int(_v))
+                finally:
+                    _s.blockSignals(False)
+            # Signals were blocked, so the valueChanged label updates did not
+            # run. Without this the panel shows the previous layer's numbers
+            # next to the new layer's slider positions.
+            self.inten_val.setText('%d%%' % int(self.inten_slider.value()))
+        except Exception:
+            pass
+        self._area = fx_area_value(layer)
+        self._area_dirty = False
+        if hasattr(self, 'pink_slider'):
+            self.pink_slider.blockSignals(True)
+            try:
+                self.pink_slider.setValue(int(layer.get('pink', 35)))
+            except Exception:
+                self.pink_slider.setValue(35)
+            finally:
+                self.pink_slider.blockSignals(False)
+            self.pink_val.setText('%d%%' % int(self.pink_slider.value()))
+            self.area_slider.blockSignals(True)
+            try:
+                self.area_slider.setValue(
+                    100 if self._area is None
+                    else max(20, int(round(self._area[2] * 100))))
+            finally:
+                self.area_slider.blockSignals(False)
+            self.area_val.setText('full' if self._area is None else
+                                  '%d%%' % int(round(self._area[2] * 100)))
+            self._holes = fx_holes_value(layer)
+            if hasattr(self, 'holes_val'):
+                if self._holes:
+                    self.holes_val.setText(
+                        '%d cut-out%s: the effect is hidden there. Right-click '
+                        'a box on the player to remove it.'
+                        % (len(self._holes),
+                           '' if len(self._holes) == 1 else 's'))
+                elif self._area is None:
+                    self.holes_val.setText(
+                        'No cut-outs - the effect covers the whole frame. '
+                        'Cut out faces with the button above.')
+                else:
+                    self.holes_val.setText(
+                        'No cut-outs - the effect is confined to the %d%% '
+                        'glow area. Cut out faces with the button above.'
+                        % int(round(self._area[2] * 100)))
+        if hasattr(self, 'faces_check'):
+            self.faces_check.blockSignals(True)
+            _pf = layer.get('protect_faces')
+            self.faces_check.setChecked(
+                bool(_pf) if _pf is not None
+                else (layer.get('preset') in ('sparkle', 'shooting')))
+            self.faces_check.blockSignals(False)
+        if hasattr(self, 'bg_only_check'):
+            self.bg_only_check.blockSignals(True)
+            _bo = layer.get('bg_only')
+            self.bg_only_check.setChecked(
+                bool(_bo) if _bo is not None
+                else (layer.get('preset') in ('sparkle', 'shooting')))
+            self.bg_only_check.blockSignals(False)
+        whole = layer.get('start') is None and layer.get('end') is None
+        self.whole_check.setChecked(whole)
+        self._set_range_spinboxes('start', 0.0 if layer.get('start') is None else layer['start'])
+        if layer.get('end') is not None:
+            self._set_range_spinboxes('end', layer['end'])
+        else:
+            try:
+                _tl = float(self.app.timeline.get_timeline_duration() or 0.0)
+            except Exception:
+                _tl = 0.0
+            self._set_range_spinboxes('end', _tl)
+        self._preset_changed()
+
+    def _area_size_changed(self, value):
+        """Glow area slider: size as a share of the frame, kept around its centre."""
+        try:
+            self._area_dirty = True
+            if value >= 100:
+                self._area = None
+                self.area_val.setText('full')
+                return
+            p = max(0.2, min(1.0, value / 100.0))
+            old = fx_area_value({'area': self._area})
+            if old:
+                cx = old[0] + old[2] / 2.0
+                cy = old[1] + old[3] / 2.0
+            else:
+                cx, cy = 0.5, 0.5
+            self._area = [max(0.0, min(1.0 - p, cx - p / 2.0)),
+                          max(0.0, min(1.0 - p, cy - p / 2.0)), p, p]
+            self._area_dirty = True
+            self.area_val.setText('%d%%' % value)
+        except Exception:
+            pass
+
+    def _queue_live(self, *_args):
+        """Coalesce slider moves into a live preview update.
+
+        A 90 ms debounce keeps a drag from rebuilding the CPU graph on every
+        tick, but the value now applies while the handle is still down.  On
+        the GPU path this is just a uniform update, so the response is visible
+        immediately instead of only after release.
+        """
+        try:
+            self._live_timer.start()
+        except Exception:
+            pass
+
+    def _apply_live(self):
+        """Push every slider to the selected layer without pressing Update."""
+        try:
+            self._live_timer.stop()
+        except Exception:
+            pass
+        layer = self._selected_layer()
+        if not layer:
+            return
+        try:
+            if hasattr(self, 'inten_slider'):
+                layer['intensity'] = max(0, min(100, int(self.inten_slider.value())))
+            if hasattr(self, 'speed_slider'):
+                layer['speed'] = max(0, min(100, int(self.speed_slider.value())))
+            if VIDEO_FX_PRESETS.get(layer.get('preset'), {}).get('color'):
+                layer['color'] = self._color
+            if VIDEO_FX_PRESETS.get(layer.get('preset'), {}).get('color2'):
+                layer['color2'] = self._color2
+            if layer.get('preset') in ('sparkle', 'shooting'):
+                if hasattr(self, 'pink_slider'):
+                    layer['pink'] = max(0, min(100, int(self.pink_slider.value())))
+                if hasattr(self, 'faces_check'):
+                    layer['protect_faces'] = bool(self.faces_check.isChecked())
+                if hasattr(self, 'bg_only_check'):
+                    layer['bg_only'] = bool(self.bg_only_check.isChecked())
+                layer['area'] = None if self._area is None else list(self._area)
+            if hasattr(self, 'whole_check'):
+                if self.whole_check.isChecked():
+                    layer['start'] = None
+                    layer['end'] = None
+                else:
+                    s_val = self._get_range_seconds('start')
+                    e_val = self._get_range_seconds('end')
+                    if e_val > s_val:
+                        layer['start'] = s_val
+                        layer['end'] = e_val
+            self._area_dirty = False
+            self.app.fx_layers_changed()
+        except Exception:
+            pass
+
+    def _hide_for_overlay(self, starter, failure_text):
+        """Save the panel, start a player overlay, then hide the panel.
+
+        The overlay is started BEFORE hiding, so a preview that is not ready
+        keeps the panel open instead of the flash-then-close bug.
+        """
+        layer = self._selected_layer()
+        if not layer or layer.get('preset') not in ('sparkle', 'shooting'):
+            QMessageBox.information(
+                self, 'FX Studio',
+                'Select a Sparkle or Shooting stars layer first.')
+            return
+        if self._collect() is None:
+            return
+        self._update_layer()
+        layer = self._selected_layer()
+        if layer is None:
+            return
+        started = False
+        try:
+            started = starter(str(layer.get('id')), reopen=self)
+        except Exception as exc:
+            self.app.status_label.setText('%s: %s' % (failure_text, exc))
+        if not started:
+            self.show()
+            self.raise_()
+            QMessageBox.information(
+                self, 'FX Studio',
+                self.app.status_label.text() or
+                'The preview is not ready yet - play a clip once, then try again.')
+            return
+        self.hide()
+        # Hiding the panel activates the main window and takes focus away
+        # from the overlay, so Esc would stop cancelling.
+        try:
+            _vw = getattr(self.app, 'video_widget', None)
+            _ov = getattr(_vw, '_crop_overlay', None) if _vw is not None else None
+            if _ov is not None:
+                QTimer.singleShot(0, _ov.setFocus)
+        except Exception:
+            pass
+
+    def _drag_on_player(self):
+        """Edit the glow box (move/resize) on the video, then return."""
+        self._hide_for_overlay(self.app.begin_sparkle_move,
+                               'Sparkle drag unavailable')
+
+    def _cutout_on_player(self):
+        """Draw one exclusion box on the video, then return."""
+        self._hide_for_overlay(self.app.begin_sparkle_cutout,
+                               'Sparkle cut-out unavailable')
+
+    def _clear_cuts(self):
+        layer = self._selected_layer()
+        if not layer or layer.get('preset') not in ('sparkle', 'shooting'):
+            return
+        self.app.clear_sparkle_holes(str(layer.get('id')))
+
+    def _undo_last_cut(self):
+        layer = self._selected_layer()
+        if not layer or layer.get('preset') not in ('sparkle', 'shooting'):
+            return
+        holes = [list(h) for h in fx_holes_value(layer)]
+        if not holes:
+            self.app.status_label.setText('No cut-outs to undo.')
+            return
+        holes.pop()
+        layer['holes'] = holes
+        try:
+            self.app.fx_layers_changed()
+        except Exception:
+            pass
+        self._refresh_list(select_id=layer.get('id'))
+        self.app.status_label.setText(
+            'Last cut-out removed (%d left).' % len(holes))
+
+    def _read_ui_range(self):
+        """(start, end) from the H/M/S/MS spinboxes, (None, None) for whole video,
+        or False after showing a validation warning."""
+        if self.whole_check.isChecked():
+            return (None, None)
+        start = self._get_range_seconds('start')
+        end = self._get_range_seconds('end')
+        if end <= start:
+            QMessageBox.warning(self, 'FX Studio', 'The end time has to be after the start time.')
+            return False
+        return (start, end)
+
+    def _collect(self, keep_holes=True):
+        kind, key = self._current_preset()
+        _cur = self._selected_layer()
+        # The layer owns the glow position: a drag on the player must not be
+        # undone by pressing Update for the pink slider.
+        _area = (self._area if self._area_dirty else
+                 (fx_area_value(_cur) if _cur is not None else self._area))
+        preset = key if kind == 'builtin' else 'tint'
+        if kind == 'custom':
+            p = next((x for x in self._custom if x.get('name') == key), None)
+            if p:
+                preset = p.get('preset', 'tint')
+        rng = self._read_ui_range()
+        if rng is False:
+            return None
+        start, end = rng
+        return fx_new_layer(preset,
+                            color=self._color if VIDEO_FX_PRESETS.get(preset, {}).get('color') else None,
+                            color2=self._color2 if VIDEO_FX_PRESETS.get(preset, {}).get('color2') else None,
+                            intensity=int(self.inten_slider.value()),
+                            speed=int(self.speed_slider.value()),
+                            start=start, end=end,
+                            protect_faces=(self.faces_check.isChecked()
+                                           if hasattr(self, 'faces_check') else True),
+                            bg_only=(self.bg_only_check.isChecked()
+                                     if hasattr(self, 'bg_only_check') else True),
+                            area=_area,
+                            pink=(int(self.pink_slider.value())
+                                  if hasattr(self, 'pink_slider') else None),
+                            holes=(fx_holes_value(_cur)
+                                   if keep_holes and _cur is not None else []))
+
+    def _add_layer(self):
+        kind, key = self._current_preset()
+        if kind == 'custom':
+            p = next((x for x in self._custom if x.get('name') == key), None)
+            if p and p.get('layers'):
+                rng = self._read_ui_range()
+                if rng is False:
+                    return
+                start, end = rng
+                last_id = None
+                for saved in p['layers']:
+                    clean = fx_normalize_layer(saved)
+                    if clean is None:
+                        continue
+                    clean.pop('id', None)
+                    clean['start'] = start
+                    clean['end'] = end
+                    added = self.app.add_fx_layer(clean)
+                    if added:
+                        last_id = added['id']
+                if last_id:
+                    self._refresh_list(select_id=last_id)
+                else:
+                    QMessageBox.information(self, 'FX Studio', 'That stack preset has no usable layers.')
+                return
+        layer = self._collect(keep_holes=False)
+        if layer is None:
+            return
+        self.app.add_fx_layer(layer)
+        self._refresh_list(select_id=layer['id'])
+
+    def _update_layer(self):
+        current = self._selected_layer()
+        if current is None:
+            QMessageBox.information(self, 'FX Studio', 'Select a layer first.')
+            return
+        clean = self._collect()
+        if clean is None:
+            return
+        clean['id'] = current.get('id')
+        try:
+            idx = self.app.fx_layers.index(current)
+            self.app.fx_layers[idx] = clean
+            self._area_dirty = False
+            self.app.fx_layers_changed()
+            self._refresh_list(select_id=clean['id'])
+        except Exception as exc:
+            QMessageBox.warning(self, 'FX Studio', 'Could not update: %s' % exc)
+
+    def _remove_layer(self):
+        current = self._selected_layer()
+        if current is None:
+            return
+        self.app.remove_fx_layer(current.get('id'))
+        self._refresh_list()
+
+    def _clear_layers(self):
+        if not self.app.fx_layers:
+            return
+        if QMessageBox.question(self, 'FX Studio', 'Remove every FX layer?',
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self.app.clear_fx_layers()
+            self._refresh_list()
+
+    def _save_custom_preset(self):
+        kind, key = self._current_preset()
+        if kind == 'custom':
+            p = next((x for x in self._custom if x.get('name') == key), None)
+            if p and p.get('layers'):
+                QMessageBox.information(self, 'FX Studio',
+                                        'That is a stack preset. Use "Save stack as preset" for a multi-layer look.')
+                return
+        name, ok = QInputDialog.getText(self, 'Custom preset', 'Name this effect:')
+        if not ok or not (name or '').strip():
+            return
+        preset = key if kind == 'builtin' else 'tint'
+        if kind == 'custom':
+            p = next((x for x in self._custom if x.get('name') == key), None)
+            if p:
+                preset = p.get('preset', 'tint')
+        self._custom = [p for p in self._custom if p.get('name') != name.strip()]
+        self._custom.append({
+            'name': name.strip(), 'preset': preset,
+            'color': self._color, 'color2': self._color2,
+            'intensity': int(self.inten_slider.value()),
+            'speed': int(self.speed_slider.value()),
+        })
+        self._store_custom_presets()
+        self._rebuild_preset_combo()
+        idx = self.preset_combo.findData('custom:' + name.strip())
+        if idx >= 0:
+            self.preset_combo.setCurrentIndex(idx)
+        self._preset_changed()
+
+    def _save_stack_preset(self):
+        layers = [l for l in (self.app.fx_layers or []) if isinstance(l, dict)]
+        if not layers:
+            QMessageBox.information(self, 'FX Studio', 'Add at least one layer first.')
+            return
+        name, ok = QInputDialog.getText(self, 'Custom stack preset', 'Name this look:')
+        if not ok or not (name or '').strip():
+            return
+        clean_layers = []
+        for layer in layers:
+            clean = fx_normalize_layer(layer)
+            if clean is None:
+                continue
+            clean.pop('id', None)
+            # A look is reusable at any time range, so store it whole-video.
+            clean['start'] = None
+            clean['end'] = None
+            clean_layers.append(clean)
+        if not clean_layers:
+            QMessageBox.information(self, 'FX Studio', 'No usable layers to save.')
+            return
+        self._custom = [p for p in self._custom if p.get('name') != name.strip()]
+        self._custom.append({'name': name.strip(), 'layers': clean_layers})
+        self._store_custom_presets()
+        self._rebuild_preset_combo()
+        idx = self.preset_combo.findData('custom:' + name.strip())
+        if idx >= 0:
+            self.preset_combo.setCurrentIndex(idx)
+        self._preset_changed()
+
+    def _delete_custom_preset(self):
+        kind, key = self._current_preset()
+        if kind != 'custom':
+            QMessageBox.information(self, 'FX Studio', 'Only custom presets can be deleted.')
+            return
+        self._custom = [p for p in self._custom if p.get('name') != key]
+        self._store_custom_presets()
+        self._rebuild_preset_combo()
+        self._preset_changed()
+
+
+# noise tolerance / minimum still duration for the review scanner.
+# Aggressive is deliberately tolerant of small animation (pulsing death
+# screens); balanced favors long, truly static menus and loading screens.
+RETRY_SENSITIVITY = {
+    'balanced': (0.0035, 2.2),
+    'aggressive': (0.0100, 1.6),
+    'conservative': (0.0020, 3.0),
+}
+
+
+class RetryScanThread(QThread):
+    progress = pyqtSignal(int, str)
+    found = pyqtSignal(list)
+    failed = pyqtSignal(str)
+
+    def __init__(self, file_path, thorough=False, include_silence=False,
+                 include_deaths=True, sensitivity='balanced', parent=None):
+        super().__init__(parent)
+        self.file_path = file_path
+        self.thorough = bool(thorough)
+        self.include_silence = bool(include_silence)
+        self.include_deaths = bool(include_deaths)
+        self.sensitivity = sensitivity
+
+    def run(self):
+        try:
+            noise, still = RETRY_SENSITIVITY.get(
+                self.sensitivity, RETRY_SENSITIVITY['balanced'])
+
+            def _prog(pct):
+                self.progress.emit(int(max(0, min(100, pct))), 'Scanning footage...')
+
+            res = scan_retry_candidates(
+                self.file_path, still_noise=noise, min_still=still,
+                thorough=self.thorough, include_silence=self.include_silence,
+                include_deaths=self.include_deaths,
+                progress=_prog, cancel=self.isInterruptionRequested)
+            if self.isInterruptionRequested():
+                self.failed.emit('Scan cancelled.')
+                return
+            self.found.emit(res)
+        except Exception as exc:
+            self.failed.emit('Scan failed: %s' % exc)
+
+
+class RetryReviewDialog(QDialog):
+    """Heuristic death/retry candidates with a tick-list before any cut."""
+
+    def __init__(self, app, file_path):
+        super().__init__(app)
+        self.app = app
+        self.file_path = file_path
+        self._candidates = []
+        self._closing = False
+        self._thread = None
+        self.setWindowTitle('Find deaths - review before cutting')
+        self.setMinimumSize(900, 580)
+        self.setStyleSheet("QDialog { background: #0f0f14; } QLabel { color: #e8e8ef; }")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 14)
+        root.setSpacing(10)
+
+        head = QLabel('💀 Death / retry helper (still-screen finder)')
+        head.setStyleSheet('font-size: 17px; font-weight: 800; color: #ff6b8a;')
+        root.addWidget(head)
+        try:
+            dur = probe_duration_seconds(file_path)
+        except Exception:
+            dur = 0
+        info = QLabel('%s  •  %s\nFinds long still / menu / loading-screen spans and silent stretches. '
+                      'Animated death screens may need Aggressive sensitivity. It is a heuristic, not a human: '
+                      'nothing is removed until you tick it.' %
+                      (Path(file_path).name, format_timecode_short(dur)))
+        info.setWordWrap(True)
+        info.setStyleSheet('color: rgba(255,255,255,0.6); font-size: 11px;')
+        root.addWidget(info)
+
+        opts = QHBoxLayout()
+        self.sensitivity_combo = QComboBox()
+        self.sensitivity_combo.addItem('Balanced', 'balanced')
+        self.sensitivity_combo.addItem('Aggressive - more candidates', 'aggressive')
+        self.sensitivity_combo.addItem('Conservative - only long stills', 'conservative')
+        self.thorough_check = QCheckBox('Thorough (4 fps analysis, slower)')
+        self.deaths_check = QCheckBox('Flag game death screens (Wasted / You Died / fade)')
+        self.deaths_check.setChecked(True)
+        self.silence_check = QCheckBox('Also flag silent stretches')
+        self.rescan_btn = QPushButton('Scan')
+        self.rescan_btn.setMinimumHeight(30)
+        self.rescan_btn.clicked.connect(self.start_scan)
+        opts.addWidget(QLabel('Sensitivity:'))
+        opts.addWidget(self.sensitivity_combo)
+        opts.addWidget(self.deaths_check)
+        opts.addWidget(self.thorough_check)
+        opts.addWidget(self.silence_check)
+        opts.addStretch()
+        opts.addWidget(self.rescan_btn)
+        root.addLayout(opts)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(True)
+        root.addWidget(self.progress)
+        self.scan_status = QLabel('Ready.')
+        self.scan_status.setStyleSheet('color: rgba(255,255,255,0.5); font-size: 11px;')
+        root.addWidget(self.scan_status)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(['Cut', 'Start', 'End', 'Length', 'Why'])
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.table.doubleClicked.connect(lambda _i: self._preview_selected())
+        root.addWidget(self.table, stretch=1)
+
+        self.timeline_note = QLabel('')
+        self.timeline_note.setWordWrap(True)
+        self.timeline_note.setStyleSheet('color: #ffd166; font-size: 11px;')
+        root.addWidget(self.timeline_note)
+
+        bottom = QHBoxLayout()
+        all_btn = QPushButton('Tick all')
+        all_btn.clicked.connect(lambda: self._set_all(Qt.CheckState.Checked))
+        none_btn = QPushButton('Tick none')
+        none_btn.clicked.connect(lambda: self._set_all(Qt.CheckState.Unchecked))
+        long_btn = QPushButton('Tick 3s+')
+        long_btn.clicked.connect(self._tick_long)
+        preview_btn = QPushButton('Preview')
+        preview_btn.clicked.connect(self._preview_selected)
+        add_btn = QPushButton('Add file to timeline')
+        add_btn.clicked.connect(self._add_file_to_timeline)
+        self.add_btn = add_btn
+        mark_btn = QPushButton('Mark on timeline')
+        mark_btn.clicked.connect(self._mark_on_timeline)
+        cut_btn = QPushButton('Cut ticked')
+        cut_btn.setStyleSheet('font-size: 14px; font-weight: 800; background: #ff4d6d; color: white; border-radius: 8px;')
+        cut_btn.setMinimumSize(150, 42)
+        cut_btn.clicked.connect(self._cut_ticked)
+        close_btn = QPushButton('Close')
+        close_btn.clicked.connect(self.reject)
+        bottom.addWidget(all_btn)
+        bottom.addWidget(none_btn)
+        bottom.addWidget(long_btn)
+        bottom.addWidget(preview_btn)
+        bottom.addWidget(add_btn)
+        bottom.addStretch()
+        bottom.addWidget(mark_btn)
+        bottom.addWidget(cut_btn)
+        bottom.addWidget(close_btn)
+        root.addLayout(bottom)
+
+        self._refresh_timeline_state()
+        QTimer.singleShot(80, self.start_scan)
+
+    # ---- scan ----
+    def start_scan(self):
+        if self._closing:
+            return
+        if self._thread is not None and self._thread.isRunning():
+            return
+        self.table.setRowCount(0)
+        self._candidates = []
+        self.progress.setValue(0)
+        self.scan_status.setText('Scanning... (a 6-hour recording takes a few minutes)')
+        self.rescan_btn.setEnabled(False)
+        th = RetryScanThread(self.file_path,
+                             thorough=self.thorough_check.isChecked(),
+                             include_silence=self.silence_check.isChecked(),
+                             include_deaths=self.deaths_check.isChecked(),
+                             sensitivity=self.sensitivity_combo.currentData() or 'balanced',
+                             parent=self)
+        th.progress.connect(self._on_progress)
+        th.found.connect(self._on_found)
+        th.failed.connect(self._on_failed)
+        th.finished.connect(self._on_thread_finished)
+        self._thread = th
+        th.start()
+
+    def _on_progress(self, pct, text):
+        if self._closing:
+            return
+        self.progress.setValue(int(pct))
+        self.scan_status.setText(text)
+
+    def _on_found(self, candidates):
+        if self._closing:
+            return
+        self._candidates = list(candidates or [])
+        self._fill_table()
+        if not self._candidates:
+            self.scan_status.setText('No long still / silent spans found. Try Aggressive sensitivity or Thorough mode.')
+        else:
+            total = sum(c.get('duration', 0) for c in self._candidates)
+            self.scan_status.setText('%d candidate span%s, %.1fs total. Tick what you want removed.' %
+                                     (len(self._candidates),
+                                      '' if len(self._candidates) == 1 else 's', total))
+
+    def _on_failed(self, msg):
+        if self._closing:
+            return
+        self.scan_status.setText(str(msg))
+        self.progress.setValue(0)
+
+    def _on_thread_finished(self):
+        if not self._closing:
+            self.rescan_btn.setEnabled(True)
+        self._thread = None
+
+    def _fill_table(self):
+        self.table.setRowCount(len(self._candidates))
+        for row, cand in enumerate(self._candidates):
+            chk = QTableWidgetItem('')
+            chk.setFlags(chk.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            # Review-first: nothing is removed unless the user ticks it.
+            chk.setCheckState(Qt.CheckState.Unchecked)
+            self.table.setItem(row, 0, chk)
+            self.table.setItem(row, 1, QTableWidgetItem(format_timecode_short(cand['start'])))
+            self.table.setItem(row, 2, QTableWidgetItem(format_timecode_short(cand['end'])))
+            self.table.setItem(row, 3, QTableWidgetItem('%.1fs' % cand.get('duration', 0)))
+            self.table.setItem(row, 4, QTableWidgetItem(str(cand.get('reason', ''))))
+        if self._candidates:
+            self.table.selectRow(0)
+
+    def _set_all(self, state):
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is not None:
+                item.setCheckState(state)
+
+    def _tick_long(self):
+        for row, cand in enumerate(self._candidates):
+            item = self.table.item(row, 0)
+            if item is not None:
+                item.setCheckState(Qt.CheckState.Checked if cand.get('duration', 0) >= 3.0
+                                   else Qt.CheckState.Unchecked)
+
+    def _checked(self):
+        out = []
+        for row, cand in enumerate(self._candidates):
+            item = self.table.item(row, 0)
+            if item is not None and item.checkState() == Qt.CheckState.Checked:
+                out.append(cand)
+        return out
+
+    # ---- preview / timeline ----
+    def _clip_for_file(self):
+        def _norm(p):
+            try:
+                return os.path.normcase(os.path.abspath(str(p)))
+            except Exception:
+                return str(p)
+        target = _norm(self.file_path)
+        return [c for c in (self.app.timeline.clips or [])
+                if _norm(getattr(c, 'file_path', '')) == target]
+
+    def _refresh_timeline_state(self):
+        clips = self._clip_for_file()
+        if clips:
+            self.timeline_note.setText('On the timeline: %d clip%s of this file. Cuts ripple-close the gaps '
+                                       '(Undo is available afterwards).' %
+                                       (len(clips), '' if len(clips) == 1 else 's'))
+            self.add_btn.setEnabled(False)
+        else:
+            self.timeline_note.setText('This file is not on the timeline yet. Add it, or use "Mark on timeline" '
+                                       'and cut manually later.')
+            self.add_btn.setEnabled(True)
+
+    def _preview_selected(self):
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self._candidates):
+            return
+        cand = self._candidates[row]
+        t_src = (float(cand['start']) + float(cand['end'])) / 2.0
+        clips = self._clip_for_file()
+        try:
+            vw = self.app.video_widget
+            if clips:
+                clip = clips[0]
+                if float(clip.in_point) <= t_src <= float(clip.out_point):
+                    tl_t = float(clip.start_time) + (t_src - float(clip.in_point))
+                    self.app.timeline.set_playhead_position(tl_t)
+                    self.app.on_timeline_playhead_moved(tl_t)
+                    return
+            if vw is not None:
+                vw.load_file(self.file_path, seek_ms=int(t_src * 1000))
+        except Exception as exc:
+            self.scan_status.setText('Preview failed: %s' % exc)
+
+    def _add_file_to_timeline(self):
+        try:
+            dur = probe_duration_seconds(self.file_path)
+            if dur <= 0:
+                dur = 60.0
+            start = float(self.app.timeline.get_timeline_duration() or 0.0)
+            clip = TimelineClip(self.file_path, 0, start, 0.0, dur, dur)
+            self.app.timeline.add_clip(clip)
+            if not any(getattr(m, 'file_path', '') == self.file_path for m in self.app.media_library):
+                item = MediaLibraryItem(self.file_path)
+                self.app.media_library.append(item)
+                self.app.media_list.addItem(item.name)
+            self.app.update_timeline_duration()
+            self.app.timeline.update()
+            self._refresh_timeline_state()
+            self.scan_status.setText('Added to the timeline at %s.' % format_timecode_short(start))
+        except Exception as exc:
+            QMessageBox.warning(self, 'Find deaths', 'Could not add the file: %s' % exc)
+
+    def _mark_on_timeline(self):
+        checked = self._checked()
+        if not checked:
+            QMessageBox.information(self, 'Find deaths', 'Tick at least one candidate first.')
+            return
+        self.app.set_retry_markers(checked, self.file_path)
+        self.accept()
+
+    def _cut_ticked(self):
+        checked = self._checked()
+        if not checked:
+            QMessageBox.information(self, 'Find deaths', 'Tick at least one candidate first.')
+            return
+        if not self._clip_for_file():
+            QMessageBox.information(self, 'Find deaths',
+                                    'Add this file to the timeline first (button at the bottom), '
+                                    'then cut the ticked moments.')
+            return
+        total = sum(float(c['end']) - float(c['start']) for c in checked)
+        reply = QMessageBox.question(
+            self, 'Cut ticked moments?',
+            'Remove %d span%s (%.1fs) from the timeline and close the gaps?\n\n'
+            'Only ticked ranges are cut. The source files are never modified, and Undo restores the timeline.' %
+            (len(checked), '' if len(checked) == 1 else 's', total),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        cuts, msg = self.app.apply_retry_cuts(self.file_path, checked)
+        QMessageBox.information(self, 'Retry cleanup', msg + '\n\nUse ↩ Undo in the timeline bar if needed.')
+        self.accept()
+
+    def closeEvent(self, event):
+        self._closing = True
+        try:
+            if self._thread is not None and self._thread.isRunning():
+                self._thread.requestInterruption()
+                self._thread.wait(2500)
+        except Exception:
+            pass
+        super().closeEvent(event)
+
 
 def main():
     # FIX SCALING ISSUE - Must be set BEFORE QApplication
